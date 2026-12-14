@@ -9,9 +9,11 @@ import { useAuth } from '../../contexts/AuthContext';
  * accrualType, annualEntitlement, carryForward, requiresReason, isActive
  */
 export default function LeavePage() {
-  const { hasRole, user } = useAuth();
-  const canManage = hasRole('ADMIN', 'HR');
-  const canApprove = canManage;
+  const { hasPermission, user } = useAuth();
+  const canManage = hasPermission('LEAVE_MANAGE');
+  const canApprove = hasPermission('LEAVE_APPROVE');
+  const canRequest = hasPermission('LEAVE_REQUEST');
+  const hasEmployeeProfile = Boolean(user?.employee?.id);
 
   const [tab, setTab] = useState('requests'); // requests | types | balances
   const [rows, setRows] = useState([]);
@@ -26,6 +28,8 @@ export default function LeavePage() {
     reason: '',
     payment: 'PAID',
   });
+  const activeTypes = types.filter((t) => t.isActive !== false);
+  const selectedLeaveType = activeTypes.find((t) => String(t.id) === String(form.leaveTypeId));
 
   const [typeForm, setTypeForm] = useState({
     name: '',
@@ -202,12 +206,16 @@ export default function LeavePage() {
               : 'Submit requests and view your balances'}
           </p>
         </div>
-        {tab === 'requests' && (
+        {tab === 'requests' && canRequest && hasEmployeeProfile && activeTypes.length > 0 && (
           <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
             {showForm ? 'Cancel' : 'Submit leave'}
           </button>
         )}
       </div>
+
+      {tab === 'requests' && !canRequest && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">Your account does not currently have permission to submit leave requests. Contact HR or an Admin to enable Leave Request access.</div>}
+      {tab === 'requests' && canRequest && !hasEmployeeProfile && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">Your login is not linked to an employee profile yet, so a leave request cannot be assigned to you. Ask HR to link your account to your employee record.</div>}
+      {tab === 'requests' && canRequest && hasEmployeeProfile && activeTypes.length === 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">There are no active leave types. HR or an Admin must configure at least one leave type before requests can be submitted.</div>}
 
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
         {tabs.map((t) => (
@@ -229,7 +237,7 @@ export default function LeavePage() {
       {/* ——— REQUESTS ——— */}
       {tab === 'requests' && (
         <>
-          {showForm && (
+          {showForm && canRequest && (
             <form
               onSubmit={submitLeave}
               className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:grid-cols-2"
@@ -243,7 +251,7 @@ export default function LeavePage() {
                   onChange={(e) => setForm({ ...form, leaveTypeId: e.target.value })}
                 >
                   <option value="">Select…</option>
-                  {types.filter((t) => t.isActive !== false).map((t) => (
+                  {activeTypes.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.name}
                       {t.annualEntitlement != null
@@ -261,17 +269,17 @@ export default function LeavePage() {
                   </p>
                 )}
               </div>
-              <div>
-                <label className="label">Payment</label>
-                <select
-                  className="input"
-                  value={form.payment}
-                  onChange={(e) => setForm({ ...form, payment: e.target.value })}
-                >
-                  <option value="PAID">Paid</option>
-                  <option value="UNPAID">Unpaid</option>
-                </select>
-              </div>
+              {selectedLeaveType?.paymentPolicy === 'EMPLOYEE_CHOICE' ? (
+                <div>
+                  <label className="label">Payment</label>
+                  <select className="input" value={form.payment} onChange={(e) => setForm({ ...form, payment: e.target.value })}>
+                    <option value="PAID">Paid</option>
+                    <option value="UNPAID">Unpaid</option>
+                  </select>
+                </div>
+              ) : (
+                <div><label className="label">Payment</label><div className="input flex items-center bg-slate-50 text-slate-600">{selectedLeaveType?.payment === 'UNPAID' || selectedLeaveType?.paymentPolicy === 'UNPAID_ONLY' ? 'Unpaid' : 'Paid'} · Set by leave policy</div></div>
+              )}
               <div>
                 <label className="label">Start</label>
                 <input

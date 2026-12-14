@@ -27,7 +27,7 @@ export default function ResetPasswordPage() {
     }
     setLoading(true);
     try {
-      await api.post('/auth/reset-password', { token, password });
+      await api.post('/auth/reset-password', { token, newPassword: password });
       toast.success('Password updated. Please sign in.');
       navigate('/login');
     } catch (err) {

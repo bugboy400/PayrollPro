@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
+import { isValidEmail } from '../../lib/format';
 
 export default function UsersPage() {
   const [users, setUsers] = useState([]);
@@ -23,8 +24,9 @@ export default function UsersPage() {
 
   const create = async (e) => {
     e.preventDefault();
+    if (!isValidEmail(form.email)) { toast.error('Enter a correctly formatted email address. Check the domain spelling (for example, gmail.com).'); return; }
     try {
-      const { data } = await api.post('/users', form);
+      const { data } = await api.post('/users', { ...form, email: form.email.trim().toLowerCase() });
       toast.success(
         data.activationToken
           ? `Account created. Dev activation token: ${data.activationToken}`
@@ -70,7 +72,9 @@ export default function UsersPage() {
               value={form.email}
               onChange={(e) => setForm({ ...form, email: e.target.value })}
               required
+              maxLength={254}
             />
+            <p className="mt-1 text-xs text-slate-500">Suggestion: double-check the domain spelling. A valid-looking address still needs email verification.</p>
           </div>
           <div>
             <label className="label">Role</label>
@@ -97,14 +101,15 @@ export default function UsersPage() {
               <th className="px-4 py-3">Email</th>
               <th className="px-4 py-3">Role</th>
               <th className="px-4 py-3">Employee</th>
-              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3">Account status</th>
+              <th className="px-4 py-3">Email verification</th>
               <th className="px-4 py-3">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
             {loading ? (
               <tr>
-                <td colSpan={5} className="px-4 py-12 text-center text-slate-400">
+                <td colSpan={6} className="px-4 py-12 text-center text-slate-400">
                   Loading…
                 </td>
               </tr>
@@ -129,8 +134,11 @@ export default function UsersPage() {
                       {u.isActive ? 'Active' : 'Inactive'}
                     </span>
                   </td>
+                  <td className="px-4 py-3"><span className={`badge ${u.activatedAt ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>{u.activatedAt ? 'Verified' : 'Pending verification'}</span></td>
                   <td className="px-4 py-3">
                     <div className="flex flex-wrap gap-2 justify-end">
+                      <button type="button" className="btn-ghost text-xs" onClick={async () => { const nextEmail = window.prompt('Enter the corrected email address:', u.email); if (!nextEmail || nextEmail.trim().toLowerCase() === u.email.toLowerCase()) return; if (!isValidEmail(nextEmail)) { toast.error('Enter a valid email address and check the domain spelling.'); return; } try { await api.patch(`/users/${u.id}/email`, { email: nextEmail.trim().toLowerCase() }); toast.success('Email updated. The account must verify the new address before signing in.'); load(); } catch (err) { toast.error(getError(err)); } }}>Change email</button>
+                      {!u.activatedAt && <button type="button" className="btn-ghost text-xs" onClick={async () => { try { await api.post(`/users/${u.id}/resend-activation`); toast.success('Verification email sent'); } catch (err) { toast.error(getError(err)); } }}>Resend verification</button>}
                       <button
                         type="button"
                         className="btn-ghost text-xs"

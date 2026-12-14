@@ -1,0 +1,1 @@
+ALTER TABLE "CompanyProfile" ADD COLUMN "taxYearStartMonth" INTEGER NOT NULL DEFAULT 7;

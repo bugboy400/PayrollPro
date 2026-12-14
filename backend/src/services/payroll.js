@@ -186,26 +186,29 @@ export function calculatePayroll({
   workingDays = 0,
   taxBrackets = [],
   statutory = {},
+  taxableIncomeYTD = 0,
+  taxPaidYTD = 0,
+  remainingMonths = 12,
+  policy = {},
+  otherEmployerRules = [],
 }) {
   if (!salary) {
     throw new Error("Salary structure is required");
   }
 
-  const basic = round2(
-    decimal(salary.basicSalary),
-  );
+  const legacySalaryBasis = String(salary.salaryBasis || policy.salaryBasis || "MONTHLY").toUpperCase();
+  const basicSalaryBasis = String(salary.basicSalaryBasis || legacySalaryBasis).toUpperCase();
+  const allowancesSalaryBasis = String(salary.allowancesSalaryBasis || legacySalaryBasis).toUpperCase();
+  if (![basicSalaryBasis, allowancesSalaryBasis].every((basis) => ["MONTHLY", "ANNUAL"].includes(basis))) {
+    throw new Error("Salary component basis must be MONTHLY or ANNUAL");
+  }
+  const basicDivisor = basicSalaryBasis === "ANNUAL" ? 12 : 1;
+  const allowancesDivisor = allowancesSalaryBasis === "ANNUAL" ? 12 : 1;
+  const basic = round2(decimal(salary.basicSalary) / basicDivisor);
 
-  const housingAllowance = round2(
-    decimal(salary.housingAllowance),
-  );
-
-  const transportAllowance = round2(
-    decimal(salary.transportAllowance),
-  );
-
-  const otherAllowance = round2(
-    decimal(salary.otherAllowance),
-  );
+  const housingAllowance = round2(decimal(salary.housingAllowance) / allowancesDivisor);
+  const transportAllowance = round2(decimal(salary.transportAllowance) / allowancesDivisor);
+  const otherAllowance = round2(decimal(salary.otherAllowance) / allowancesDivisor);
 
   const allowances = round2(
     housingAllowance +
@@ -219,7 +222,8 @@ export function calculatePayroll({
    *
    * Attendance does NOT contain overtimeHours.
    */
-  const overtimeHours = Array.isArray(overtimeRequests)
+  const overtimeEnabled = policy.enableOvertime !== false;
+  const overtimeHours = overtimeEnabled && Array.isArray(overtimeRequests)
     ? overtimeRequests.reduce(
         (total, request) =>
           total + decimal(request.durationHours),
@@ -250,15 +254,22 @@ export function calculatePayroll({
         )
       : 0;
 
-  const gross = round2(
-    Math.max(
-      0,
-      basic +
-        allowances +
-        overtime -
-        unpaidLeaveDeduction,
-    ),
-  );
+  const customComponents = Array.isArray(salary.customComponents) ? salary.customComponents : [];
+  const normalizedComponents = customComponents.map((item, index) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`Salary component ${index + 1} is invalid`);
+    const name = String(item.name || "").trim().slice(0, 80);
+    const type = String(item.type || "EARNING").toUpperCase();
+    const amount = decimal(item.amount);
+    if (!name || !["EARNING", "DEDUCTION"].includes(type) || amount < 0 || !Number.isFinite(amount)) throw new Error(`Salary component ${index + 1} must have a name, valid type, and non-negative amount`);
+    return { name, code: String(item.code || name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")).slice(0, 40), type, amount: round2(amount / (String(item.salaryBasis || allowancesSalaryBasis).toUpperCase() === "ANNUAL" ? 12 : 1)), salaryBasis: String(item.salaryBasis || allowancesSalaryBasis).toUpperCase(), taxable: item.taxable !== false, statutory: item.statutory !== false };
+  });
+  const customEarnings = round2(normalizedComponents.filter((x) => x.type === "EARNING").reduce((sum, x) => sum + x.amount, 0));
+  const customDeductions = round2(normalizedComponents.filter((x) => x.type === "DEDUCTION").reduce((sum, x) => sum + x.amount, 0));
+  const customTaxableEarnings = round2(normalizedComponents.filter((x) => x.type === "EARNING" && x.taxable).reduce((sum, x) => sum + x.amount, 0));
+  const customStatutoryEarnings = round2(normalizedComponents.filter((x) => x.type === "EARNING" && x.statutory).reduce((sum, x) => sum + x.amount, 0));
+  const statutoryAllowances = round2(allowances + customStatutoryEarnings);
+  const statutoryGross = round2(Math.max(0, basic + statutoryAllowances + overtime - unpaidLeaveDeduction));
+  const gross = round2(Math.max(0, basic + allowances + customEarnings + overtime - unpaidLeaveDeduction));
 
   const statutoryResult = {
     ssf: emptyStatutoryResult(),
@@ -266,7 +277,12 @@ export function calculatePayroll({
   };
 
   const rules = Array.isArray(statutory.rules)
-    ? statutory.rules
+    ? statutory.rules.filter((rule) => {
+        const scheme = String(rule?.scheme || "").toUpperCase();
+        if (scheme === "SSF" && policy.enableSSF === false) return false;
+        if (scheme === "EPF" && policy.enableEPF === false) return false;
+        return true;
+      })
     : [];
 
   for (const item of rules) {
@@ -316,8 +332,8 @@ export function calculatePayroll({
     const base = calculateStatutoryBase({
       baseType: item.baseType,
       basic,
-      allowances,
-      gross,
+      allowances: statutoryAllowances,
+      gross: statutoryGross,
       baseDefinition: item.baseDefinition,
     });
 
@@ -364,30 +380,34 @@ export function calculatePayroll({
   const employerPF =
     statutoryResult.epf.employer;
 
+  const otherEmployerContributions = (Array.isArray(otherEmployerRules) ? otherEmployerRules : []).map((rule) => {
+    const baseKey = String(rule.baseType || "BASIC").toUpperCase();
+    const base = baseKey === "GROSS" ? gross : baseKey === "ALLOWANCES" ? allowances : basic;
+    const amount = rule.calculation === "FIXED_MONTHLY"
+      ? decimal(rule.fixedAmount || 0)
+      : base * decimal(rule.rate || 0) / 100;
+    return { ruleId: rule.id, name: rule.name, base, rate: rule.rate == null ? null : Number(rule.rate), amount: round2(Math.max(0, amount)), version: rule.version, authority: rule.authority, sourceUrl: rule.sourceUrl };
+  });
+  const employerOtherContributions = round2(otherEmployerContributions.reduce((sum, item) => sum + item.amount, 0));
+
   /*
    * Tax is calculated after employee statutory
    * contributions and before other deductions.
    */
-  const taxableIncome = round2(
-    Math.max(
-      0,
-      gross -
-        employeeSSF -
-        employeePF,
-    ),
-  );
+  const taxableIncome = round2(Math.max(0, basic + allowances + overtime + customTaxableEarnings - unpaidLeaveDeduction - employeeSSF - employeePF));
 
-  const tax = calculateProgressiveTax(
-    taxableIncome,
-    taxBrackets,
-  );
+  const monthsRemaining = Math.max(1, Math.min(12, Math.floor(decimal(remainingMonths) || 12)));
+  const annualTaxableIncome = round2(Math.max(0, decimal(taxableIncomeYTD)) + taxableIncome * monthsRemaining);
+  const annualTaxLiability = calculateProgressiveTax(annualTaxableIncome, taxBrackets);
+  const taxDueForRemainingYear = Math.max(0, annualTaxLiability - Math.max(0, decimal(taxPaidYTD)));
+  const tax = policy.enableIncomeTax === false ? 0 : round2(taxDueForRemainingYear / monthsRemaining);
 
   /*
    * These remain explicit so additional
    * deductions/adjustments can be introduced
    * later without changing the calculation shape.
    */
-  const otherDeductions = 0;
+  const otherDeductions = policy.enableOtherDeductions === false ? 0 : customDeductions;
   const adjustment = 0;
 
   const net = round2(
@@ -401,10 +421,19 @@ export function calculatePayroll({
 
   return {
     basic,
+    salaryBasis: legacySalaryBasis,
+    basicSalaryBasis,
+    allowancesSalaryBasis,
+    salaryBasisDivisor: basicDivisor,
 
     housingAllowance,
     transportAllowance,
     otherAllowance,
+    customComponents: normalizedComponents,
+    customEarnings,
+    customDeductions,
+    customTaxableEarnings,
+    customStatutoryEarnings,
 
     allowances,
 
@@ -423,9 +452,19 @@ export function calculatePayroll({
 
     employeePF,
     employerPF,
+    employerOtherContributions,
+    otherEmployerContributions,
 
     taxableIncome,
+    annualTaxableIncome,
+    annualTaxLiability,
+    taxableIncomeYTD: round2(Math.max(0, decimal(taxableIncomeYTD))),
+    taxPaidYTD: round2(Math.max(0, decimal(taxPaidYTD))),
+    remainingMonths: monthsRemaining,
     tax,
+    taxEnabled: policy.enableIncomeTax !== false,
+    overtimeEnabled,
+    statutoryPolicy: { enableSSF: policy.enableSSF !== false, enableEPF: policy.enableEPF !== false },
 
     otherDeductions,
     adjustment,

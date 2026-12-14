@@ -8,13 +8,13 @@ import ResetPasswordPage from './pages/auth/ResetPasswordPage';
 import DashboardPage from './pages/shared/DashboardPage';
 import EmployeesPage from './pages/shared/EmployeesPage';
 import EmployeeDetailPage from './pages/shared/EmployeeDetailPage';
-import AttendancePage from './pages/shared/AttendancePage';
-import LeavePage from './pages/shared/LeavePage';
-import OvertimePage from './pages/shared/OvertimePage';
+import TimeLeavePage from './pages/shared/TimeLeavePage';
 import SalaryPage from './pages/shared/SalaryPage';
 import PayrollPage from './pages/shared/PayrollPage';
 import PayslipsPage from './pages/shared/PayslipsPage';
 import UsersPage from './pages/admin/UsersPage';
+import AccountLinkRequestsPage from './pages/admin/AccountLinkRequestsPage';
+import ProfileChangeRequestsPage from './pages/admin/ProfileChangeRequestsPage';
 import CompanyPage from './pages/admin/CompanyPage';
 import AccountLimitsPage from './pages/admin/AccountLimitsPage';
 import AuditPage from './pages/admin/AuditPage';
@@ -24,17 +24,19 @@ import ReportsAnalyticsPage from './pages/shared/ReportsAnalyticsPage';
 import SettingsPage from './pages/shared/SettingsPage';
 import NotificationsPage from './pages/shared/NotificationsPage';
 import ProfilePage from './pages/shared/ProfilePage';
-import TaxBracketsPage from './pages/admin/TaxBracketsPage';
+import PayrollSetupPage from './pages/admin/PayrollSetupPage';
+import AdministrationPage from './pages/admin/AdministrationPage';
 import OrgPage from './pages/admin/OrgPage';
 import HolidaysPage from './pages/shared/HolidaysPage';
 import PerformancePage from './pages/shared/PerformancePage';
 import LoadingScreen from './components/LoadingScreen';
 
-function Protected({ children, roles }) {
-  const { user, loading, hasRole } = useAuth();
+function Protected({ children, roles, permissions }) {
+  const { user, loading, hasRole, hasAnyPermission } = useAuth();
   if (loading) return <LoadingScreen />;
   if (!user) return <Navigate to="/login" replace />;
   if (roles && !hasRole(...roles)) return <Navigate to="/" replace />;
+  if (permissions && !hasAnyPermission(...permissions)) return <Navigate to="/" replace />;
   return children;
 }
 
@@ -55,30 +57,35 @@ export default function App() {
 
       <Route element={<Protected><AppLayout /></Protected>}>
         <Route index element={<DashboardPage />} />
-        <Route path="employees" element={<EmployeesPage />} />
-        <Route path="employees/:id" element={<EmployeeDetailPage />} />
-        <Route path="attendance" element={<AttendancePage />} />
-        <Route path="leave" element={<LeavePage />} />
-        <Route path="overtime" element={<OvertimePage />} />
-        <Route path="salary" element={<SalaryPage />} />
-        <Route path="payroll" element={<PayrollPage />} />
-        <Route path="payslips" element={<PayslipsPage />} />
-        <Route path="reports" element={<ReportsPage />} />
-        <Route path="reports-analytics" element={<ReportsAnalyticsPage />} />
+        <Route path="employees" element={<Protected permissions={['EMPLOYEE_VIEW', 'EMPLOYEE_CREATE', 'EMPLOYEE_EDIT']}><EmployeesPage /></Protected>} />
+        <Route path="employees/:id" element={<Protected permissions={['EMPLOYEE_VIEW', 'EMPLOYEE_EDIT']}><EmployeeDetailPage /></Protected>} />
+        <Route path="time-leave" element={<Protected permissions={['ATTENDANCE_VIEW', 'ATTENDANCE_EDIT', 'LEAVE_VIEW', 'LEAVE_REQUEST', 'LEAVE_MANAGE', 'LEAVE_APPROVE', 'OVERTIME_VIEW', 'OVERTIME_REQUEST', 'OVERTIME_MANAGE']}><TimeLeavePage /></Protected>} />
+        <Route path="attendance" element={<Navigate to="/time-leave?tab=attendance" replace />} />
+        <Route path="leave" element={<Navigate to="/time-leave?tab=leave" replace />} />
+        <Route path="overtime" element={<Navigate to="/time-leave?tab=overtime" replace />} />
+        <Route path="salary" element={<Protected roles={['ADMIN', 'HR', 'PAYROLL_MANAGER']} permissions={['SALARY_VIEW', 'SALARY_EDIT']}><SalaryPage /></Protected>} />
+        <Route path="payroll" element={<Protected permissions={['PAYROLL_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK', 'PAYSLIP_VIEW', 'PAYMENT_VIEW']}><PayrollPage /></Protected>} />
+        <Route path="payslips" element={<Navigate to="/payroll?tab=payslips" replace />} />
+        <Route path="reports" element={<Protected permissions={['REPORT_CREATE', 'REPORT_VIEW_OWN', 'REPORT_VIEW_ASSIGNED', 'REPORT_VIEW_ALL', 'REPORT_COMMENT', 'REPORT_UPDATE', 'REPORT_ASSIGN', 'REPORT_RESOLVE', 'REPORT_CLOSE']}><ReportsPage /></Protected>} />
+        <Route path="reports-analytics" element={<Protected permissions={['ANALYTICS_VIEW', 'REPORT_EXPORT']}><ReportsAnalyticsPage /></Protected>} />
         <Route path="notifications" element={<NotificationsPage />} />
         <Route path="profile" element={<ProfilePage />} />
         <Route path="settings" element={<SettingsPage />} />
-        <Route path="holidays" element={<HolidaysPage />} />
-        <Route path="performance" element={<PerformancePage />} />
-        <Route path="audit" element={<AuditPage />} />
+        <Route path="holidays" element={<Protected permissions={['HOLIDAY_VIEW', 'HOLIDAY_MANAGE']}><HolidaysPage /></Protected>} />
+        <Route path="performance" element={<Protected permissions={['PERFORMANCE_VIEW', 'PERFORMANCE_MANAGE']}><PerformancePage /></Protected>} />
+        <Route path="audit" element={<Protected permissions={['AUDIT_VIEW']}><AuditPage /></Protected>} />
 
+        <Route path="admin" element={<Protected roles={['ADMIN']}><AdministrationPage /></Protected>} />
         <Route path="admin/account-limits" element={<Protected roles={['ADMIN']}><AccountLimitsPage /></Protected>} />
         <Route path="admin/company" element={<Protected roles={['ADMIN']}><CompanyPage /></Protected>} />
         <Route path="admin/organization" element={<Protected roles={['ADMIN', 'HR']}><OrgPage /></Protected>} />
         <Route path="admin/users" element={<Protected roles={['ADMIN']}><UsersPage /></Protected>} />
+        <Route path="admin/account-linking" element={<Protected roles={['ADMIN']}><AccountLinkRequestsPage /></Protected>} />
+        <Route path="admin/profile-changes" element={<Protected roles={['ADMIN', 'HR']} permissions={['EMPLOYEE_EDIT']}><ProfileChangeRequestsPage /></Protected>} />
         <Route path="admin/permissions" element={<Protected roles={['ADMIN']}><PermissionsPage /></Protected>} />
         <Route path="admin/records" element={<Protected roles={['ADMIN']}><AuditPage /></Protected>} />
-        <Route path="admin/tax-brackets" element={<Protected roles={['ADMIN']}><TaxBracketsPage /></Protected>} />
+        <Route path="admin/tax-brackets" element={<Navigate to="/admin/payroll-setup" replace />} />
+        <Route path="admin/payroll-setup" element={<Protected permissions={['PAYROLL_CONFIG_VIEW']}><PayrollSetupPage /></Protected>} />
 
         <Route path="users" element={<Navigate to="/admin/users" replace />} />
         <Route path="company" element={<Navigate to="/admin/company" replace />} />

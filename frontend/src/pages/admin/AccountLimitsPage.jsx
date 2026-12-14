@@ -6,6 +6,7 @@ export default function AccountLimitsPage() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState({});
+  const [loadError, setLoadError] = useState('');
 
   useEffect(() => {
     api
@@ -18,7 +19,7 @@ export default function AccountLimitsPage() {
           maxPayrollManagers: data.limits?.maxPayrollManagers,
         });
       })
-      .catch((err) => toast.error(getError(err)))
+      .catch((err) => { setLoadError(getError(err)); toast.error(getError(err)); })
       .finally(() => setLoading(false));
   }, []);
 
@@ -33,10 +34,19 @@ export default function AccountLimitsPage() {
     }
   };
 
-  if (loading || !data) {
+  if (loading) {
     return (
       <div className="flex h-64 items-center justify-center">
         <div className="h-8 w-8 animate-spin rounded-full border-4 border-brand-200 border-t-brand-600" />
+      </div>
+    );
+  }
+  if (!data) {
+    return (
+      <div className="mx-auto max-w-xl rounded-xl border border-red-200 bg-white p-6">
+        <h1 className="text-lg font-semibold text-slate-900">Could not load account limits</h1>
+        <p className="mt-2 text-sm text-slate-600">{loadError || 'The account-limit service did not return data.'}</p>
+        <button type="button" className="btn-primary mt-4" onClick={() => window.location.reload()}>Retry</button>
       </div>
     );
   }

@@ -11,9 +11,9 @@ import { useAuth } from '../../contexts/AuthContext';
  * - Reject:  POST /api/attendance/requests/:requestId/reject   { rejectedReason }
  */
 export default function AttendancePage() {
-  const { user, hasRole } = useAuth();
+  const { user, hasPermission, hasRole } = useAuth();
   const isEmployee = user?.role === 'EMPLOYEE';
-  const canApprove = hasRole('ADMIN', 'HR');
+  const canApprove = hasPermission('ATTENDANCE_EDIT');
 
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -142,7 +142,7 @@ export default function AttendancePage() {
 
       setPending(list);
     } catch (err) {
-      console.error(err);
+      toast.error(getError(err));
       setPending(pendingFromRows(attendanceRows));
     } finally {
       setPendingLoading(false);
@@ -489,18 +489,33 @@ export default function AttendancePage() {
                   .filter((r) => r.hasAttendance !== false && (r.checkIn || r.id))
                   .map((r) => {
                     const badge = statusBadge(r);
-                    const latestInReq = (r.requests || []).find(
-                      (x) => x.type === 'CHECK_IN' && String(x.status).toUpperCase() === 'PENDING' && x.id,
-                    );
-                    const latestOutReq = (r.requests || []).find(
-                      (x) => x.type === 'CHECK_OUT' && String(x.status).toUpperCase() === 'PENDING' && x.id,
-                    );
+                    // Match the request-card data to this attendance row. The
+                    // /attendance list may omit nested requests even though
+                    // /attendance/requests returns the real AttendanceRequest.id.
+                    const matchesAttendance = (request) => {
+                      const requestAttendanceId =
+                        request?.attendanceId ?? request?.attendance?.id;
+                      return requestAttendanceId != null && r.id != null &&
+                        String(requestAttendanceId) === String(r.id);
+                    };
+                    const latestInReq =
+                      pending.find((x) => matchesAttendance(x) && x.type === 'CHECK_IN') ||
+                      (r.requests || []).find(
+                        (x) => x.type === 'CHECK_IN' && String(x.status).toUpperCase() === 'PENDING' && x.id,
+                      );
+                    const latestOutReq =
+                      pending.find((x) => matchesAttendance(x) && x.type === 'CHECK_OUT') ||
+                      (r.requests || []).find(
+                        (x) => x.type === 'CHECK_OUT' && String(x.status).toUpperCase() === 'PENDING' && x.id,
+                      );
                     // Only actionable when a real time exists AND (status pending)
                     const pendingIn =
                       Boolean(r.checkIn) &&
                       r.checkInStatus === 'PENDING' &&
-                      (latestInReq || true); // still show if pending; approve will resolve id
-                    const pendingOut = Boolean(r.checkOut) && r.checkOutStatus === 'PENDING';
+                      Boolean(latestInReq);
+                    const pendingOut =
+                      Boolean(r.checkOut) && r.checkOutStatus === 'PENDING' &&
+                      Boolean(latestOutReq);
                     return (
                       <tr key={r.id || `${r.employeeId}-${r.workDate}`}>
                         {!isEmployee && (
@@ -558,13 +573,7 @@ export default function AttendancePage() {
                                     type="button"
                                     className="btn-primary text-xs px-2 py-1"
                                     onClick={() =>
-                                      approveRequest(
-                                        latestInReq || {
-                                          type: 'CHECK_IN',
-                                          attendanceId: r.id,
-                                          attendance: r,
-                                        },
-                                      )
+                                      approveRequest(latestInReq)
                                     }
                                   >
                                     Approve in
@@ -573,13 +582,7 @@ export default function AttendancePage() {
                                     type="button"
                                     className="btn-secondary text-xs px-2 py-1"
                                     onClick={() =>
-                                      rejectRequest(
-                                        latestInReq || {
-                                          type: 'CHECK_IN',
-                                          attendanceId: r.id,
-                                          attendance: r,
-                                        },
-                                      )
+                                      rejectRequest(latestInReq)
                                     }
                                   >
                                     Reject in
@@ -592,13 +595,7 @@ export default function AttendancePage() {
                                     type="button"
                                     className="btn-primary text-xs px-2 py-1"
                                     onClick={() =>
-                                      approveRequest(
-                                        latestOutReq || {
-                                          type: 'CHECK_OUT',
-                                          attendanceId: r.id,
-                                          attendance: r,
-                                        },
-                                      )
+                                      approveRequest(latestOutReq)
                                     }
                                   >
                                     Approve out
@@ -607,13 +604,7 @@ export default function AttendancePage() {
                                     type="button"
                                     className="btn-secondary text-xs px-2 py-1"
                                     onClick={() =>
-                                      rejectRequest(
-                                        latestOutReq || {
-                                          type: 'CHECK_OUT',
-                                          attendanceId: r.id,
-                                          attendance: r,
-                                        },
-                                      )
+                                      rejectRequest(latestOutReq)
                                     }
                                   >
                                     Reject out

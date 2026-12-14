@@ -4,8 +4,9 @@ import api, { getError } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
 
 export default function OvertimePage() {
-  const { hasRole } = useAuth();
-  const canApprove = hasRole('ADMIN', 'HR');
+  const { hasPermission } = useAuth();
+  const canApprove = hasPermission('OVERTIME_MANAGE');
+  const canRequest = hasPermission('OVERTIME_REQUEST');
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -62,12 +63,12 @@ export default function OvertimePage() {
           <h1 className="text-2xl font-bold text-slate-900">Overtime</h1>
           <p className="text-sm text-slate-500">Requests and approvals</p>
         </div>
-        <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
+        {canRequest && <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
           {showForm ? 'Cancel' : 'Request overtime'}
-        </button>
+        </button>}
       </div>
 
-      {showForm && (
+      {showForm && canRequest && (
         <form onSubmit={submit} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm grid gap-3 sm:grid-cols-2">
           <div>
             <label className="label">Date</label>

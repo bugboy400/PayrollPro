@@ -1,10 +1,8 @@
+import { formatNepalNumber } from '../lib/format';
 function money(v) {
   const n = Number(v || 0);
-  const abs = Math.abs(n).toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  return n < 0 ? `(${abs})` : abs;
+  const abs = formatNepalNumber(Math.abs(n), 2);
+  return n < 0 ? `(NPR ${abs})` : `NPR ${abs}`;
 }
 
 function periodLabel(year, month) {
@@ -44,17 +42,20 @@ export default function PayslipDocument({ data, company }) {
   const dedTotal = deductions.reduce((s, [, v]) => s + Number(v || 0), 0);
 
   const companyName = company?.companyName || 'PayrollPro';
-  const companyLine = [company?.address, company?.phone].filter(Boolean).join('  ·  ');
+  const companyLine = [company?.address, company?.phone, company?.email].filter(Boolean).join('  ·  ');
+  const logoSrc = company?.logoUrl ? (company.logoUrl.startsWith('http') ? company.logoUrl : `${String(import.meta.env.VITE_API_URL || '/api').replace(/\/api\/?$/, '')}${company.logoUrl}`) : null;
 
   return (
-    <article className="payslip-sheet mx-auto w-full max-w-[210mm] overflow-hidden rounded-sm bg-white text-slate-800 shadow-xl ring-1 ring-slate-200">
+    <article className="payslip-sheet relative mx-auto w-full max-w-[210mm] overflow-hidden rounded-sm bg-white text-slate-800 shadow-xl ring-1 ring-slate-200">
+      {logoSrc && <img src={logoSrc} alt="" aria-hidden="true" className="pointer-events-none absolute left-1/2 top-1/2 z-0 max-h-[360px] max-w-[360px] -translate-x-1/2 -translate-y-1/2 object-contain opacity-[0.055]" />}
+      <div className="relative z-10">
       {/* Header */}
       <header className="relative bg-slate-900 px-8 pb-6 pt-7 text-white">
         <div className="absolute right-0 top-0 h-full w-1/3 bg-gradient-to-l from-brand-600/30 to-transparent" />
         <div className="relative flex items-start justify-between gap-6">
           <div className="flex items-start gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-brand-600 text-lg font-bold">
-              P
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-white/15 bg-white/10 p-1">
+              {logoSrc ? <img src={logoSrc} alt={`${companyName} logo`} className="max-h-full max-w-full object-contain" /> : <span className="text-lg font-bold">P</span>}
             </div>
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-brand-300">
@@ -112,6 +113,7 @@ export default function PayslipDocument({ data, company }) {
           Confidential
         </p>
       </footer>
+      </div>
     </article>
   );
 }

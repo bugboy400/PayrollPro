@@ -50,3 +50,10 @@
     max-width: none !important;
   }
 }
+
+:root { --brand-accent: #2563eb; }
+.btn-primary { background-color: var(--brand-accent) !important; }
+.btn-primary:hover { filter: brightness(0.92); }
+html[data-font-scale="small"] { font-size: 14px; }
+html[data-font-scale="normal"] { font-size: 16px; }
+html[data-font-scale="large"] { font-size: 18px; }

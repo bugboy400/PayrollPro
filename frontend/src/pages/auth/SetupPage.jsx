@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
+import { isValidEmail, isValidNepalPhone, isValidNepalPan } from '../../lib/format';
 
 export default function SetupPage() {
   const navigate = useNavigate();
@@ -42,10 +43,11 @@ export default function SetupPage() {
       toast.error('Passwords do not match');
       return;
     }
-    if (form.password.length < 8) {
-      toast.error('Password must be at least 8 characters');
-      return;
-    }
+    if (!isValidEmail(form.email)) { toast.error('Enter a valid email address and check the domain spelling.'); return; }
+    if (form.phone && !isValidNepalPhone(form.phone)) { toast.error('Enter a valid Nepal mobile number, e.g. 98XXXXXXXX or +97798XXXXXXXX.'); return; }
+    if (form.pan && !isValidNepalPan(form.pan)) { toast.error('Nepal PAN must contain exactly 9 digits.'); return; }
+    if (form.vat && !isValidNepalPan(form.vat)) { toast.error('VAT/PAN registration number must contain exactly 9 digits.'); return; }
+    if (form.password.length < 12) { toast.error('Password must be at least 12 characters'); return; }
     setLoading(true);
     try {
       await api.post('/setup', {
@@ -141,7 +143,9 @@ export default function SetupPage() {
                   onChange={set('email')}
                   required
                   autoComplete="email"
+                  maxLength={254}
                 />
+                <p className="mt-1 text-xs text-slate-500">Suggestion: check the full domain carefully. The account email is verified through its activation link.</p>
               </div>
               <div>
                 <label className="label">Password *</label>
@@ -151,7 +155,7 @@ export default function SetupPage() {
                   value={form.password}
                   onChange={set('password')}
                   required
-                  minLength={8}
+                  minLength={12}
                   autoComplete="new-password"
                 />
               </div>

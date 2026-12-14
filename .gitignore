@@ -1,13 +1,31 @@
+
+# Environment variables
 .env
 .env.*
 !.env.example
+
+# Node.js
 node_modules/
+
+# Build files
 dist/
 build/
+
+# Flutter / Dart
 .dart_tool/
 .flutter-plugins
 .flutter-plugins-dependencies
 .pub-cache/
+
+# Testing
 coverage/
+
+# Uploads and private data
 backend/uploads/*
 !backend/uploads/.gitkeep
+backend/private-uploads/*
+!backend/private-uploads/.gitkeep
+
+# Database backups
+*.dump
+*.sql

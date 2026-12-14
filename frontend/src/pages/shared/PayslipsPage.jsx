@@ -3,6 +3,7 @@ import toast from 'react-hot-toast';
 import { Printer, Download, X } from 'lucide-react';
 import api, { getError } from '../../api/client';
 import PayslipDocument from '../../components/PayslipDocument';
+import { formatNPR } from '../../lib/format';
 
 export default function PayslipsPage() {
   const [periods, setPeriods] = useState([]);
@@ -159,17 +160,20 @@ export default function PayslipsPage() {
   };
 
   const downloadBackendPdf = async () => {
-    const id = slip?.id || slip?.payrollRecord?.payslip?.id;
-    if (!id) {
-      toast.error('No payslip id — use Print for the designed slip');
+    const record = slip?.payrollRecord || {};
+    const payslipId = record.payslip?.id || record.payslipId || (slip?.id && slip.id !== record.id ? slip.id : null);
+    const recordId = record.id || (!payslipId ? slip?.id : null);
+    if (!payslipId && !recordId) {
+      toast.error('Select a payroll record before downloading its PDF.');
       return;
     }
     try {
-      const res = await api.get(`/payslips/${id}/pdf`, { responseType: 'blob' });
+      const endpoint = payslipId ? `/payslips/${payslipId}/pdf` : `/payroll-records/${recordId}/pdf`;
+      const res = await api.get(endpoint, { responseType: 'blob' });
       const url = window.URL.createObjectURL(new Blob([res.data], { type: 'application/pdf' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `payslip-${id}.pdf`;
+      a.download = `payslip-${payslipId || recordId}.pdf`;
       a.click();
       window.URL.revokeObjectURL(url);
     } catch (err) {
@@ -245,7 +249,7 @@ export default function PayslipsPage() {
                         <p className="font-mono text-xs text-brand-600">{r.employee?.employeeCode}</p>
                       </div>
                       <span className="tabular-nums text-slate-700">
-                        {Number(r.net || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        {formatNPR(r.net || 0)}
                       </span>
                     </button>
                   </li>
@@ -269,7 +273,7 @@ export default function PayslipsPage() {
                 </button>
                 <button type="button" className="btn-secondary" onClick={downloadBackendPdf}>
                   <Download className="h-4 w-4" />
-                  API PDF
+                  Download PDF
                 </button>
                 <button type="button" className="btn-ghost" onClick={() => setSlip(null)}>
                   <X className="h-4 w-4" />

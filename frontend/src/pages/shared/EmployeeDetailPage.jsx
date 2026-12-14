@@ -4,11 +4,14 @@ import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
 import { ArrowLeft } from 'lucide-react';
+import { formatNPR } from '../../lib/format';
 
 export default function EmployeeDetailPage() {
   const { id } = useParams();
-  const { hasRole } = useAuth();
-  const canEdit = hasRole('ADMIN', 'HR');
+  const { hasPermission, hasRole } = useAuth();
+  const canEdit = hasPermission('EMPLOYEE_EDIT');
+  const canLinkAccount = hasRole('ADMIN', 'HR') && hasPermission('EMPLOYEE_EDIT');
+  const canManageEmployment = hasRole('ADMIN', 'HR');
   const [emp, setEmp] = useState(null);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
@@ -51,6 +54,20 @@ export default function EmployeeDetailPage() {
       );
     }
   }, [id]);
+
+  const createAccount = async () => {
+    try {
+      const { data } = await api.post(`/employees/${id}/create-account`);
+      toast.success(data.message || 'Employee account linked');
+      if (data.account?.activationToken) {
+        const activationUrl = `${window.location.origin}/reset-password?token=${data.account.activationToken}`;
+        window.alert(`Employee ID: ${data.employeeCode}\n\nDevelopment activation link (email may also be sent):\n${activationUrl}`);
+      }
+      load();
+    } catch (err) {
+      toast.error(getError(err));
+    }
+  };
 
   const save = async (e) => {
     e.preventDefault();
@@ -99,23 +116,30 @@ export default function EmployeeDetailPage() {
             {editing ? 'Cancel' : 'Edit'}
           </button>
         )}
+        {canLinkAccount && !emp.user && (
+          <button type="button" className="btn-primary" onClick={createAccount}>Create / link login</button>
+        )}
       </div>
 
       {editing ? (
         <form onSubmit={save} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm grid gap-3 sm:grid-cols-2">
           <div><label className="label">First name</label><input className="input" value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} /></div>
+          <div><label className="label">Middle name</label><input className="input" value={form.middleName} onChange={(e) => setForm({ ...form, middleName: e.target.value })} /></div>
           <div><label className="label">Last name</label><input className="input" value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} /></div>
           <div><label className="label">Phone</label><input className="input" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></div>
-          <div>
-            <label className="label">Status</label>
-            <select className="input" value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
-              <option value="ACTIVE">ACTIVE</option>
-              <option value="INACTIVE">INACTIVE</option>
-              <option value="TERMINATED">TERMINATED</option>
-              <option value="ON_LEAVE">ON_LEAVE</option>
-            </select>
-          </div>
+          {canManageEmployment && (
+            <div>
+              <label className="label">Status</label>
+              <select className="input" value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="INACTIVE">INACTIVE</option>
+                <option value="TERMINATED">TERMINATED</option>
+                <option value="ON_LEAVE">ON_LEAVE</option>
+              </select>
+            </div>
+          )}
           <div className="sm:col-span-2"><label className="label">Address</label><input className="input" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></div>
+          {canManageEmployment && <>
           <div>
             <label className="label">Branch</label>
             <select className="input" value={form.branchId} onChange={(e) => setForm({ ...form, branchId: e.target.value })}>
@@ -134,6 +158,7 @@ export default function EmployeeDetailPage() {
               {designations.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
             </select>
           </div>
+          </>}
           <div className="sm:col-span-2">
             <button type="submit" className="btn-primary">Save changes</button>
           </div>
@@ -144,6 +169,7 @@ export default function EmployeeDetailPage() {
             <h2 className="font-semibold">Personal</h2>
             <dl className="grid grid-cols-2 gap-2 text-sm">
               <dt className="text-slate-500">Email</dt><dd>{emp.email}</dd>
+              <dt className="text-slate-500">Login account</dt><dd>{emp.user ? (emp.user.isActive ? 'Linked · Active' : 'Linked · Inactive') : 'Not linked'}</dd>
               <dt className="text-slate-500">Phone</dt><dd>{emp.phone || '—'}</dd>
               <dt className="text-slate-500">Status</dt>
               <dd><span className="badge bg-green-100 text-green-800">{emp.status}</span></dd>
@@ -163,10 +189,10 @@ export default function EmployeeDetailPage() {
             <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 lg:col-span-2">
               <h2 className="font-semibold">Salary structure</h2>
               <dl className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
-                <dt className="text-slate-500">Basic</dt><dd className="font-medium">{Number(emp.salary.basicSalary).toLocaleString()}</dd>
-                <dt className="text-slate-500">Housing</dt><dd>{Number(emp.salary.housingAllowance || 0).toLocaleString()}</dd>
-                <dt className="text-slate-500">Transport</dt><dd>{Number(emp.salary.transportAllowance || 0).toLocaleString()}</dd>
-                <dt className="text-slate-500">Other</dt><dd>{Number(emp.salary.otherAllowance || 0).toLocaleString()}</dd>
+                <dt className="text-slate-500">Basic</dt><dd className="font-medium">{formatNPR(emp.salary.basicSalary)}</dd>
+                <dt className="text-slate-500">Housing</dt><dd>{formatNPR(emp.salary.housingAllowance || 0)}</dd>
+                <dt className="text-slate-500">Transport</dt><dd>{formatNPR(emp.salary.transportAllowance || 0)}</dd>
+                <dt className="text-slate-500">Other</dt><dd>{formatNPR(emp.salary.otherAllowance || 0)}</dd>
               </dl>
             </div>
           )}

@@ -4,13 +4,19 @@ import api, { getError } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
 
 export default function ReportsPage() {
-  const { hasRole } = useAuth();
-  const canManage = hasRole('ADMIN', 'HR');
+  const { hasPermission, hasRole } = useAuth();
+  const canReview = hasRole('ADMIN', 'HR');
+  const canManage = hasPermission('REPORT_UPDATE') || hasPermission('REPORT_ASSIGN') || hasPermission('REPORT_RESOLVE') || hasPermission('REPORT_CLOSE');
+  const canCreate = hasPermission('REPORT_CREATE');
+  const canComment = hasPermission('REPORT_COMMENT');
+  const canAssign = hasPermission('REPORT_ASSIGN');
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
   const [detail, setDetail] = useState(null);
   const [comment, setComment] = useState('');
+  const [assignees, setAssignees] = useState([]);
+  const [assignedToId, setAssignedToId] = useState('');
   const [form, setForm] = useState({
     category: 'Payroll Issue',
     subject: '',
@@ -30,7 +36,8 @@ export default function ReportsPage() {
 
   useEffect(() => {
     load();
-  }, []);
+    if (canAssign) api.get('/reports/assignees').then(({ data }) => setAssignees(Array.isArray(data) ? data : [])).catch((err) => toast.error(getError(err)));
+  }, [canAssign]);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -49,6 +56,7 @@ export default function ReportsPage() {
     try {
       const { data } = await api.get(`/reports/concerns/${id}`);
       setDetail(data);
+      setAssignedToId(data.assignedTo?.id ? String(data.assignedTo.id) : '');
     } catch (err) {
       toast.error(getError(err));
     }
@@ -56,10 +64,29 @@ export default function ReportsPage() {
 
   const updateStatus = async (status) => {
     if (!detail) return;
+    if (['RESOLVED', 'REJECTED', 'CLOSED', 'REOPENED'].includes(status) && comment.trim().length < 5) {
+      toast.error('Enter a reason of at least five characters before this action.');
+      return;
+    }
     try {
       const { data } = await api.patch(`/reports/concerns/${detail.id}`, { status, message: comment || undefined });
       setDetail(data);
       toast.success('Updated');
+      load();
+    } catch (err) {
+      toast.error(getError(err));
+    }
+  };
+
+  const assignReport = async () => {
+    if (!detail) return;
+    try {
+      const assignmentReason = window.prompt('Why is this report being assigned or unassigned? (minimum 5 characters)');
+      if (!assignmentReason || assignmentReason.trim().length < 5) return;
+      const { data } = await api.patch(`/reports/concerns/${detail.id}`, { assignedToId: assignedToId || null, assignmentReason });
+      setDetail(data);
+      toast.success('Report assignment updated');
+      await openDetail(detail.id);
       load();
     } catch (err) {
       toast.error(getError(err));
@@ -85,12 +112,12 @@ export default function ReportsPage() {
           <h1 className="text-2xl font-bold text-slate-900">Reports & Concerns</h1>
           <p className="text-sm text-slate-500">Employee reports, complaints and resolution</p>
         </div>
-        <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
+        {canCreate && <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
           {showForm ? 'Cancel' : 'Submit report'}
-        </button>
+        </button>}
       </div>
 
-      {showForm && (
+      {showForm && canCreate && (
         <form onSubmit={submit} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
@@ -178,18 +205,29 @@ export default function ReportsPage() {
                   </ul>
                 </div>
               )}
+              {Array.isArray(detail.assignmentHistory) && detail.assignmentHistory.length > 0 && (
+                <div className="border-t border-slate-100 pt-3"><h3 className="text-sm font-semibold">Assignment history</h3><ul className="mt-2 space-y-2">{detail.assignmentHistory.map((item) => <li key={item.id} className="rounded-lg bg-slate-50 px-3 py-2 text-xs"><p>{item.previousUserId ? `User #${item.previousUserId}` : 'Unassigned'} → {item.newUserId ? `User #${item.newUserId}` : 'Unassigned'}</p><p className="text-slate-500">{item.reason} · {item.changedBy?.email || 'Reviewer'} · {new Date(item.createdAt).toLocaleString()}</p></li>)}</ul></div>
+              )}
+              {canAssign && !['RESOLVED', 'REJECTED', 'CLOSED'].includes(String(detail.status).toUpperCase()) && canReview && (
+                <div className="border-t border-slate-100 pt-3 space-y-2">
+                  <label className="label">Assign report to</label>
+                  <div className="flex flex-wrap gap-2">
+                    <select className="input min-w-[220px] flex-1" value={assignedToId} onChange={(e) => setAssignedToId(e.target.value)}>
+                      <option value="">Unassigned</option>
+                      {assignees.map((u) => <option key={u.id} value={u.id}>{u.email} ({u.role?.replace('_', ' ')})</option>)}
+                    </select>
+                    <button type="button" className="btn-secondary" onClick={assignReport}>Save assignment</button>
+                  </div>
+                </div>
+              )}
               <div className="border-t border-slate-100 pt-3 space-y-2">
-                <textarea className="input min-h-[70px]" placeholder="Comment or note" value={comment} onChange={(e) => setComment(e.target.value)} />
+                {canComment && <textarea className="input min-h-[70px]" placeholder={canReview ? 'Comment or decision reason (required to resolve/close)' : 'Investigation comment'} value={comment} onChange={(e) => setComment(e.target.value)} />}
                 <div className="flex flex-wrap gap-2">
-                  <button type="button" className="btn-secondary text-xs" onClick={addComment}>Add comment</button>
-                  {canManage && (
-                    <>
-                      <button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('ACKNOWLEDGED')}>Acknowledge</button>
-                      <button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('UNDER_REVIEW')}>Under review</button>
-                      <button type="button" className="btn-primary text-xs" onClick={() => updateStatus('RESOLVED')}>Resolve</button>
-                      <button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('CLOSED')}>Close</button>
-                    </>
-                  )}
+                  {canComment && <button type="button" className="btn-secondary text-xs" onClick={addComment}>Add comment</button>}
+                  {canReview && !['RESOLVED', 'REJECTED', 'CLOSED'].includes(String(detail.status).toUpperCase()) && <><button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('ACKNOWLEDGED')}>Acknowledge</button><button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('UNDER_REVIEW')}>Under review</button></>}
+                  {canReview && hasPermission('REPORT_RESOLVE') && !['RESOLVED', 'REJECTED', 'CLOSED'].includes(String(detail.status).toUpperCase()) && <><button type="button" className="btn-primary text-xs" onClick={() => updateStatus('RESOLVED')}>Resolve</button><button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('REJECTED')}>Reject</button></>}
+                  {canReview && hasPermission('REPORT_CLOSE') && !['RESOLVED', 'REJECTED', 'CLOSED'].includes(String(detail.status).toUpperCase()) && <button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('CLOSED')}>Close</button>}
+                  {hasRole('ADMIN') && ['RESOLVED', 'REJECTED', 'CLOSED'].includes(String(detail.status).toUpperCase()) && <button type="button" className="btn-secondary text-xs" onClick={() => updateStatus('REOPENED')}>Reopen with reason</button>}
                 </div>
               </div>
             </div>

@@ -1,123 +1,78 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { addMonths, eachDayOfInterval, endOfMonth, endOfQuarter, endOfYear, format, getDay, isSameDay, startOfMonth, startOfQuarter, startOfYear, subMonths } from 'date-fns';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
 
+const week = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const dateKey = (d) => format(d, 'yyyy-MM-dd');
+const asDate = (v) => new Date(`${String(v).slice(0, 10)}T00:00:00`);
+
 export default function HolidaysPage() {
-  const { hasRole } = useAuth();
-  const canManage = hasRole('ADMIN');
-  const [rows, setRows] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState({ name: '', holidayDate: '', isPaid: true, type: 'PUBLIC', description: '' });
+  const { hasPermission } = useAuth();
+  const canManage = hasPermission('HOLIDAY_MANAGE');
+  const [rows, setRows] = useState([]), [schedules, setSchedules] = useState([]), [branches, setBranches] = useState([]);
+  const [loading, setLoading] = useState(true), [cursor, setCursor] = useState(new Date()), [view, setView] = useState('month'), [branchId, setBranchId] = useState(''), [showArchived, setShowArchived] = useState(false);
+  const [showForm, setShowForm] = useState(false), [editing, setEditing] = useState(null), [showScheduleForm, setShowScheduleForm] = useState(false), [archiveTarget, setArchiveTarget] = useState(null);
+  const blankHoliday = { name: '', holidayDate: '', endDate: '', isPaid: true, type: 'PUBLIC', description: '', branchId: '' };
+  const [form, setForm] = useState(blankHoliday);
+  const [scheduleForm, setScheduleForm] = useState({ name: 'Standard work week', branchId: '', workingWeekdays: [1, 2, 3, 4, 5], effectiveFrom: dateKey(new Date()), effectiveTo: '' });
 
   const load = () => {
     setLoading(true);
-    api
-      .get('/holidays')
-      .then(({ data }) => setRows(Array.isArray(data) ? data : []))
-      .catch((err) => toast.error(getError(err)))
-      .finally(() => setLoading(false));
+    Promise.all([api.get('/holidays', { params: { year: cursor.getFullYear(), ...(branchId ? { branchId } : {}) } }), api.get('/work-schedules'), api.get('/branches')])
+      .then(([h, s, b]) => { setRows(Array.isArray(h.data) ? h.data : []); setSchedules(Array.isArray(s.data) ? s.data : []); setBranches(Array.isArray(b.data) ? b.data : []); })
+      .catch((e) => toast.error(getError(e))).finally(() => setLoading(false));
   };
+  useEffect(() => { load(); }, [cursor.getFullYear(), branchId]);
 
-  useEffect(() => {
-    load();
-  }, []);
+  const visibleRows = rows.filter((h) => showArchived || h.isActive !== false);
+  const period = useMemo(() => view === 'month' ? [startOfMonth(cursor), endOfMonth(cursor)] : view === 'quarter' ? [startOfQuarter(cursor), endOfQuarter(cursor)] : [startOfYear(cursor), endOfYear(cursor)], [cursor, view]);
+  const days = useMemo(() => eachDayOfInterval({ start: period[0], end: period[1] }), [period]);
+  const holidaysFor = (day) => visibleRows.filter((h) => { const a = asDate(h.holidayDate), b = asDate(h.endDate || h.holidayDate); return day >= a && day <= b; });
+  const scheduleFor = (day) => schedules.filter((s) => s.isActive && (!branchId || !s.branchId || String(s.branchId) === String(branchId)) && asDate(s.effectiveFrom) <= day && (!s.effectiveTo || asDate(s.effectiveTo) >= day)).sort((a,b) => Number(Boolean(b.branchId)) - Number(Boolean(a.branchId)))[0];
+  const title = view === 'month' ? format(cursor, 'MMMM yyyy') : view === 'quarter' ? `Q${Math.floor(cursor.getMonth()/3)+1} ${cursor.getFullYear()}` : String(cursor.getFullYear());
+  const move = (delta) => setCursor((d) => view === 'month' ? addMonths(d, delta) : view === 'quarter' ? addMonths(d, delta*3) : new Date(d.getFullYear()+delta, d.getMonth(), 1));
 
-  const create = async (e) => {
+  const saveHoliday = async (e) => {
     e.preventDefault();
     try {
-      await api.post('/holidays', form);
-      toast.success('Holiday added');
-      setShowForm(false);
-      setForm({ name: '', holidayDate: '', isPaid: true, type: 'PUBLIC', description: '' });
-      load();
-    } catch (err) {
-      toast.error(getError(err));
-    }
+      const payload = { ...form, branchId: form.branchId || null, endDate: form.endDate || null };
+      if (editing) await api.patch(`/holidays/${editing}`, payload); else await api.post('/holidays', payload);
+      toast.success(editing ? 'Holiday updated' : 'Holiday added'); setShowForm(false); setEditing(null); setForm(blankHoliday); load();
+    } catch (e) { toast.error(getError(e)); }
+  };
+  const editHoliday = (h) => { setEditing(h.id); setForm({ name:h.name, holidayDate:dateKey(asDate(h.holidayDate)), endDate:h.endDate ? dateKey(asDate(h.endDate)) : '', isPaid:h.isPaid, type:h.type, description:h.description || '', branchId:h.branchId ? String(h.branchId) : '' }); setShowForm(true); window.setTimeout(() => document.getElementById('holiday-editor')?.scrollIntoView({ behavior:'smooth', block:'start' }), 0); };
+  const archiveHoliday = async () => { if (!archiveTarget) return; try { await api.delete(`/holidays/${archiveTarget.id}`); toast.success('Holiday archived. Archived records are now shown below.'); setShowArchived(true); setArchiveTarget(null); load(); } catch(e) { toast.error(getError(e)); } };
+  const restoreHoliday = async (h) => { try { await api.patch(`/holidays/${h.id}`, { isActive:true }); toast.success('Holiday restored'); load(); } catch(e) { toast.error(getError(e)); } };
+  const saveSchedule = async (e) => { e.preventDefault(); try { await api.post('/work-schedules', { ...scheduleForm, branchId:scheduleForm.branchId || null, effectiveTo:scheduleForm.effectiveTo || null }); toast.success('Work schedule saved'); setShowScheduleForm(false); load(); } catch(e) { toast.error(getError(e)); } };
+  const archiveSchedule = async (s) => { if (!confirm(`Archive the ${s.name} schedule?`)) return; try { await api.patch(`/work-schedules/${s.id}`, { isActive:false }); toast.success('Schedule archived'); load(); } catch(e) { toast.error(getError(e)); } };
+  const exportCsv = () => {
+    const lines = [['Name','Start date','End date','Type','Paid','Branch','Status'], ...visibleRows.map(h => [h.name,dateKey(asDate(h.holidayDate)),dateKey(asDate(h.endDate || h.holidayDate)),h.type,h.isPaid?'Yes':'No',h.branch?.name || (h.branchId ? branches.find(b=>b.id===h.branchId)?.name : 'Company-wide'),h.isActive===false?'Archived':'Active'])];
+    const csv = lines.map(r => r.map(v => `"${String(v ?? '').replaceAll('"','""')}"`).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'})); const a = document.createElement('a'); a.href=url; a.download=`company-calendar-${cursor.getFullYear()}.csv`; a.click(); URL.revokeObjectURL(url);
   };
 
-  const remove = async (id) => {
-    if (!confirm('Delete this holiday?')) return;
-    try {
-      await api.delete(`/holidays/${id}`);
-      toast.success('Deleted');
-      load();
-    } catch (err) {
-      toast.error(getError(err));
-    }
+  const renderDay = (day) => {
+    const hs = holidaysFor(day), sched = scheduleFor(day), working = sched ? sched.workingWeekdays.includes(getDay(day)) : [1,2,3,4,5].includes(getDay(day));
+    return <div key={dateKey(day)} className={`min-h-28 border border-slate-200 p-2 ${!working ? 'bg-slate-50' : 'bg-white'}`}>
+      <div className="flex items-center justify-between"><span className={`text-xs font-semibold ${isSameDay(day,new Date())?'rounded-full bg-blue-600 px-2 py-1 text-white':'text-slate-700'}`}>{format(day,'d')}</span>{!working && <span className="text-[10px] text-slate-400">Off</span>}</div>
+      <div className="mt-1 space-y-1">{hs.map(h => <div key={h.id} title={`${h.name}${h.description?` — ${h.description}`:''}`} className={`rounded px-1.5 py-1 text-[10px] leading-tight ${h.isActive===false?'bg-slate-200 text-slate-500 line-through':h.type==='PUBLIC'?'bg-rose-100 text-rose-800':h.type==='OPTIONAL'?'bg-amber-100 text-amber-800':'bg-blue-100 text-blue-800'}`}>{h.name}{h.branchId ? ` · ${branches.find(b=>b.id===h.branchId)?.name || 'Branch'}` : ''}</div>)}</div>
+    </div>;
   };
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Holiday Calendar</h1>
-          <p className="text-sm text-slate-500">Public and company holidays</p>
-        </div>
-        {canManage && (
-          <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
-            {showForm ? 'Cancel' : 'Add holiday'}
-          </button>
-        )}
-      </div>
+  return <div className="space-y-6">
+    <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between"><div><h1 className="text-2xl font-bold text-slate-900">Company Calendar</h1><p className="mt-1 text-sm text-slate-500">Shared source of truth for holidays, branch closures and working schedules used by attendance and payroll.</p></div><div className="flex flex-wrap gap-2"><button className="btn-secondary" onClick={exportCsv}>Export CSV</button>{canManage && <button className="btn-primary" onClick={()=>{setEditing(null);setForm(blankHoliday);setShowForm(v=>!v);}}>{showForm?'Cancel':'Add holiday / closure'}</button>}</div></div>
+    {showForm && canManage && <form id="holiday-editor" onSubmit={saveHoliday} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:grid-cols-2"><div className="sm:col-span-2"><h2 className="font-semibold">{editing ? "Edit holiday / closure" : "Add holiday / closure"}</h2><p className="text-xs text-slate-500">{editing ? "Update the selected record. Its ID and audit history are retained." : "Create a company-wide or branch-specific holiday."}</p></div><div><label className="label">Name</label><input className="input" required value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></div><div><label className="label">Scope</label><select className="input" value={form.branchId} onChange={e=>setForm({...form,branchId:e.target.value})}><option value="">Company-wide</option>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></div><div><label className="label">Start date</label><input type="date" required className="input" value={form.holidayDate} onChange={e=>setForm({...form,holidayDate:e.target.value})}/></div><div><label className="label">End date</label><input type="date" min={form.holidayDate || undefined} className="input" value={form.endDate} onChange={e=>setForm({...form,endDate:e.target.value})}/></div><div><label className="label">Type</label><select className="input" value={form.type} onChange={e=>setForm({...form,type:e.target.value})}><option value="PUBLIC">Public</option><option value="COMPANY">Company</option><option value="OPTIONAL">Optional</option></select></div><label className="mt-6 flex items-center gap-2 text-sm"><input type="checkbox" checked={form.isPaid} onChange={e=>setForm({...form,isPaid:e.target.checked})}/>Paid holiday</label><div className="sm:col-span-2"><label className="label">Description / reason</label><textarea className="input" rows="2" value={form.description} onChange={e=>setForm({...form,description:e.target.value})}/></div><div className="sm:col-span-2"><button className="btn-primary">{editing?'Save changes':'Save holiday'}</button><button type="button" className="btn-secondary ml-2" onClick={()=>{setShowForm(false);setEditing(null);setForm(blankHoliday);}}>Cancel</button></div></form>}
 
-      {showForm && canManage && (
-        <form onSubmit={create} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm grid gap-3 sm:grid-cols-2">
-          <div><label className="label">Name</label><input className="input" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
-          <div><label className="label">Date</label><input type="date" className="input" required value={form.holidayDate} onChange={(e) => setForm({ ...form, holidayDate: e.target.value })} /></div>
-          <div>
-            <label className="label">Type</label>
-            <select className="input" value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
-              <option value="PUBLIC">PUBLIC</option>
-              <option value="COMPANY">COMPANY</option>
-              <option value="OPTIONAL">OPTIONAL</option>
-            </select>
-          </div>
-          <label className="flex items-center gap-2 text-sm mt-6">
-            <input type="checkbox" checked={form.isPaid} onChange={(e) => setForm({ ...form, isPaid: e.target.checked })} />
-            Paid holiday
-          </label>
-          <div className="sm:col-span-2">
-            <button type="submit" className="btn-primary">Save</button>
-          </div>
-        </form>
-      )}
+    <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><button className="btn-secondary" onClick={()=>move(-1)}>‹</button><button className="btn-secondary" onClick={()=>setCursor(new Date())}>Today</button><button className="btn-secondary" onClick={()=>move(1)}>›</button><h2 className="ml-2 text-lg font-semibold text-slate-900">{title}</h2></div><div className="flex flex-wrap gap-2"><select className="input min-w-36" value={branchId} onChange={e=>setBranchId(e.target.value)}><option value="">All branches</option>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select><div className="flex rounded-lg bg-slate-100 p-1">{['month','quarter','year'].map(v=><button key={v} onClick={()=>setView(v)} className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize ${view===v?'bg-white text-slate-900 shadow-sm':'text-slate-500'}`}>{v}</button>)}</div></div></div>
+      <div className="mt-4 flex flex-wrap gap-3 text-xs text-slate-600"><span><i className="mr-1 inline-block h-2.5 w-2.5 rounded bg-rose-300"/>Public</span><span><i className="mr-1 inline-block h-2.5 w-2.5 rounded bg-blue-300"/>Company</span><span><i className="mr-1 inline-block h-2.5 w-2.5 rounded bg-amber-300"/>Optional</span><span><i className="mr-1 inline-block h-2.5 w-2.5 rounded bg-slate-300"/>Non-working day</span><label className="ml-auto flex items-center gap-1"><input type="checkbox" checked={showArchived} onChange={e=>setShowArchived(e.target.checked)}/>Show archived</label></div>
+      {loading ? <div className="py-16 text-center text-sm text-slate-400">Loading calendar…</div> : view==='month' ? <div className="mt-3 grid grid-cols-7">{week.map(w=><div key={w} className="border-b border-slate-200 py-2 text-center text-xs font-semibold text-slate-500">{w}</div>)}{Array.from({length:getDay(period[0])}).map((_,i)=><div key={`pad-${i}`} className="min-h-28 border border-slate-100 bg-slate-50/50"/>)}{days.map(renderDay)}</div> : view==='quarter' ? <div className="mt-4 grid gap-5 md:grid-cols-3">{[0,1,2].map(i=>{const m=addMonths(startOfQuarter(cursor),i);const md=eachDayOfInterval({start:startOfMonth(m),end:endOfMonth(m)});return <div key={i}><h3 className="mb-2 font-semibold">{format(m,'MMMM')}</h3><div className="grid grid-cols-7">{week.map(w=><div key={w} className="py-1 text-center text-[10px] text-slate-400">{w[0]}</div>)}{Array.from({length:getDay(startOfMonth(m))}).map((_,j)=><div key={`p${j}`}/>)}{md.map(d=><div key={dateKey(d)} className={`min-h-12 border border-slate-100 p-1 text-[11px] ${holidaysFor(d).length?'bg-rose-50':''}`}><div>{format(d,'d')}</div>{holidaysFor(d).slice(0,1).map(h=><div key={h.id} className="truncate text-[9px] text-rose-700">{h.name}</div>)}</div>)}</div></div>})}</div> : <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">{Array.from({length:12},(_,i)=>{const m=new Date(cursor.getFullYear(),i,1);return <button key={i} onClick={()=>{setCursor(m);setView('month')}} className="rounded-lg border border-slate-200 p-3 text-left hover:border-blue-300"><div className="mb-2 font-semibold">{format(m,'MMMM')}</div><div className="grid grid-cols-7 gap-1">{Array.from({length:getDay(m)}).map((_,j)=><span key={`p${j}`}/>)}{eachDayOfInterval({start:m,end:endOfMonth(m)}).map(d=><span key={dateKey(d)} className={`h-2 rounded-full ${holidaysFor(d).length?'bg-rose-400':'bg-slate-200'}`}/>)}</div><div className="mt-2 text-xs text-slate-500">{visibleRows.filter(h=>asDate(h.holidayDate).getMonth()===i).length} holiday entries</div></button>})}</div>}
+    </section>
 
-      <div className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-100 bg-slate-50 text-xs uppercase text-slate-500">
-            <tr>
-              <th className="px-4 py-3">Date</th>
-              <th className="px-4 py-3">Name</th>
-              <th className="px-4 py-3">Type</th>
-              <th className="px-4 py-3">Paid</th>
-              {canManage && <th className="px-4 py-3"></th>}
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-50">
-            {loading ? (
-              <tr><td colSpan={5} className="px-4 py-12 text-center text-slate-400">Loading…</td></tr>
-            ) : rows.length === 0 ? (
-              <tr><td colSpan={5} className="px-4 py-12 text-center text-slate-400">No holidays configured</td></tr>
-            ) : (
-              rows.map((h) => (
-                <tr key={h.id}>
-                  <td className="px-4 py-3">{h.holidayDate ? new Date(h.holidayDate).toLocaleDateString() : ''}</td>
-                  <td className="px-4 py-3 font-medium">{h.name}</td>
-                  <td className="px-4 py-3">{h.type}</td>
-                  <td className="px-4 py-3">{h.isPaid ? 'Yes' : 'No'}</td>
-                  {canManage && (
-                    <td className="px-4 py-3 text-right">
-                      <button type="button" className="text-sm text-red-600" onClick={() => remove(h.id)}>Delete</button>
-                    </td>
-                  )}
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
+    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold text-slate-900">Holiday records</h2><p className="text-sm text-slate-500">Changes are retained in the audit history; archive rather than delete.</p></div></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-sm"><thead className="border-b bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Date / range</th><th className="px-3 py-2">Name</th><th className="px-3 py-2">Scope</th><th className="px-3 py-2">Type</th><th className="px-3 py-2">Paid</th><th className="px-3 py-2">Status</th>{canManage&&<th/>}</tr></thead><tbody className="divide-y">{visibleRows.map(h=><tr key={h.id}><td className="px-3 py-3">{dateKey(asDate(h.holidayDate))}{h.endDate&&dateKey(asDate(h.endDate))!==dateKey(asDate(h.holidayDate))?` – ${dateKey(asDate(h.endDate))}`:''}</td><td className="px-3 py-3 font-medium">{h.name}</td><td className="px-3 py-3">{branches.find(b=>b.id===h.branchId)?.name || 'Company-wide'}</td><td className="px-3 py-3">{h.type}</td><td className="px-3 py-3">{h.isPaid?'Yes':'No'}</td><td className="px-3 py-3">{h.isActive===false?'Archived':'Active'}</td>{canManage&&<td className="whitespace-nowrap px-3 py-3 text-right">{h.isActive===false?<button className="text-blue-600" onClick={()=>restoreHoliday(h)}>Restore</button>:<><button className="mr-3 text-blue-600" onClick={()=>editHoliday(h)}>Edit</button><button className="text-red-600" onClick={()=>setArchiveTarget(h)}>Archive</button></>}</td>}</tr>)}{!visibleRows.length&&<tr><td colSpan={canManage?7:6} className="px-3 py-8 text-center text-slate-400">No holiday records for this year and scope.</td></tr>}</tbody></table></div></section>
+
+    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold text-slate-900">Weekly work schedules</h2><p className="text-sm text-slate-500">Effective-dated company-wide and branch schedules; payroll uses the applicable schedule for each employee and date.</p></div>{canManage&&<button className="btn-secondary" onClick={()=>setShowScheduleForm(v=>!v)}>{showScheduleForm?'Cancel':'Add schedule'}</button>}</div>{showScheduleForm&&canManage&&<form onSubmit={saveSchedule} className="mt-4 grid gap-3 rounded-lg bg-slate-50 p-4 sm:grid-cols-2"><div><label className="label">Name</label><input className="input" required value={scheduleForm.name} onChange={e=>setScheduleForm({...scheduleForm,name:e.target.value})}/></div><div><label className="label">Branch</label><select className="input" value={scheduleForm.branchId} onChange={e=>setScheduleForm({...scheduleForm,branchId:e.target.value})}><option value="">Company-wide</option>{branches.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></div><div className="sm:col-span-2"><label className="label">Working days</label><div className="flex flex-wrap gap-3">{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((d,i)=><label key={d} className="flex items-center gap-1 text-sm"><input type="checkbox" checked={scheduleForm.workingWeekdays.includes(i)} onChange={e=>setScheduleForm(c=>({...c,workingWeekdays:e.target.checked?[...c.workingWeekdays,i].sort() : c.workingWeekdays.filter(x=>x!==i)}))}/>{d}</label>)}</div></div><div><label className="label">Effective from</label><input type="date" className="input" required value={scheduleForm.effectiveFrom} onChange={e=>setScheduleForm({...scheduleForm,effectiveFrom:e.target.value})}/></div><div><label className="label">Effective to (optional)</label><input type="date" className="input" value={scheduleForm.effectiveTo} onChange={e=>setScheduleForm({...scheduleForm,effectiveTo:e.target.value})}/></div><div><button className="btn-primary">Save schedule</button></div></form>}<div className="mt-3 overflow-x-auto"><table className="w-full text-left text-sm"><thead className="border-b bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Schedule</th><th className="px-3 py-2">Scope</th><th className="px-3 py-2">Working days</th><th className="px-3 py-2">Effective period</th><th className="px-3 py-2">Status</th>{canManage&&<th/>}</tr></thead><tbody className="divide-y">{schedules.map(s=><tr key={s.id}><td className="px-3 py-3 font-medium">{s.name}</td><td className="px-3 py-3">{s.branch?.name||'Company-wide'}</td><td className="px-3 py-3">{s.workingWeekdays.map(d=>week[d]).join(', ')}</td><td className="px-3 py-3">{dateKey(asDate(s.effectiveFrom))} – {s.effectiveTo?dateKey(asDate(s.effectiveTo)):'Ongoing'}</td><td className="px-3 py-3">{s.isActive?'Active':'Archived'}</td>{canManage&&<td className="px-3 py-3 text-right">{s.isActive&&<button className="text-red-600" onClick={()=>archiveSchedule(s)}>Archive</button>}</td>}</tr>)}</tbody></table></div></section>
+    {archiveTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"><div className="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-xl"><h2 className="text-lg font-semibold">Archive holiday?</h2><p className="text-sm text-slate-600">“{archiveTarget.name}” will be marked archived, not deleted. Its audit history remains available and it will no longer affect future payroll calculations.</p><div className="flex justify-end gap-2"><button className="btn-secondary" onClick={()=>setArchiveTarget(null)}>Cancel</button><button className="btn-primary" onClick={archiveHoliday}>Archive record</button></div></div></div>}
+  </div>;
 }

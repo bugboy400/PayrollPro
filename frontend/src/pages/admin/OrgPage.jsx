@@ -5,6 +5,7 @@ import { useAuth } from '../../contexts/AuthContext';
 
 export default function OrgPage() {
   const { hasRole } = useAuth();
+  const canManage = hasRole('ADMIN') || hasRole('HR');
   const [departments, setDepartments] = useState([]);
   const [designations, setDesignations] = useState([]);
   const [branches, setBranches] = useState([]);
@@ -68,11 +69,37 @@ export default function OrgPage() {
     try {
       await api.post('/org/designations', {
         title: desForm.title,
-        departmentId: desForm.departmentId ? Number(desForm.departmentId) : undefined,
+        departmentId: desForm.departmentId ? Number(desForm.departmentId) : null,
       });
       toast.success('Designation created');
       setDesForm({ title: '', departmentId: '' });
       setShowDes(false);
+      load();
+    } catch (err) {
+      toast.error(getError(err));
+    }
+  };
+
+  const edit = async (type, row) => {
+    try {
+      if (type === 'branches') {
+        const name = window.prompt('Branch name', row.name);
+        if (name === null) return;
+        const address = window.prompt('Branch address', row.address || '');
+        if (address === null) return;
+        await api.patch(`/org/branches/${row.id}`, { name: name.trim(), address: address.trim() || null });
+      } else if (type === 'departments') {
+        const name = window.prompt('Department name', row.name);
+        if (name === null) return;
+        const code = window.prompt('Department code', row.code);
+        if (code === null) return;
+        await api.patch(`/org/departments/${row.id}`, { name: name.trim(), code: code.trim() });
+      } else {
+        const title = window.prompt('Designation title', row.title);
+        if (title === null) return;
+        await api.patch(`/org/designations/${row.id}`, { title: title.trim(), departmentId: row.departmentId ?? null });
+      }
+      toast.success('Updated successfully');
       load();
     } catch (err) {
       toast.error(getError(err));
@@ -107,7 +134,7 @@ export default function OrgPage() {
             <h2 className="text-base font-semibold text-slate-900">Branches</h2>
             <p className="text-sm text-slate-500">Manage company branches and locations.</p>
           </div>
-          {hasRole('ADMIN') && (
+          {canManage && (
             <button className="btn-primary text-sm" onClick={() => setShowBranch(!showBranch)}>
               {showBranch ? 'Cancel' : 'Add Branch'}
             </button>
@@ -151,8 +178,11 @@ export default function OrgPage() {
                     <td className="px-5 py-3 font-medium text-slate-800">{b.name}</td>
                     <td className="px-5 py-3 text-slate-600">{b.address || '—'}</td>
                     <td className="px-5 py-3 text-right">
-                      {hasRole('ADMIN') && (
-                        <button className="text-sm text-red-600 hover:text-red-700" onClick={() => remove('branches', b.id)}>Delete</button>
+                      {canManage && (
+                        <div className="inline-flex items-center gap-3">
+                          <button className="text-sm text-brand-600 hover:text-brand-700" onClick={() => edit('branches', b)}>Edit</button>
+                          <button className="text-sm text-red-600 hover:text-red-700" onClick={() => remove('branches', b.id)}>Delete</button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -170,7 +200,7 @@ export default function OrgPage() {
             <h2 className="text-base font-semibold text-slate-900">Departments</h2>
             <p className="text-sm text-slate-500">Manage company departments.</p>
           </div>
-          {hasRole('ADMIN') && (
+          {canManage && (
             <button className="btn-primary text-sm" onClick={() => setShowDept(!showDept)}>
               {showDept ? 'Cancel' : 'Add Department'}
             </button>
@@ -203,8 +233,11 @@ export default function OrgPage() {
                     <td className="px-5 py-3 font-medium text-slate-800">{d.name}</td>
                     <td className="px-5 py-3 font-mono text-xs text-slate-500">{d.code}</td>
                     <td className="px-5 py-3 text-right">
-                      {hasRole('ADMIN') && (
-                        <button className="text-sm text-red-600 hover:text-red-700" onClick={() => remove('departments', d.id)}>Delete</button>
+                      {canManage && (
+                        <div className="inline-flex items-center gap-3">
+                          <button className="text-sm text-brand-600 hover:text-brand-700" onClick={() => edit('departments', d)}>Edit</button>
+                          <button className="text-sm text-red-600 hover:text-red-700" onClick={() => remove('departments', d.id)}>Delete</button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -222,7 +255,7 @@ export default function OrgPage() {
             <h2 className="text-base font-semibold text-slate-900">Designations</h2>
             <p className="text-sm text-slate-500">Manage employee designations and department assignments.</p>
           </div>
-          {hasRole('ADMIN') && (
+          {canManage && (
             <button className="btn-primary text-sm" onClick={() => setShowDes(!showDes)}>
               {showDes ? 'Cancel' : 'Add Designation'}
             </button>
@@ -262,8 +295,11 @@ export default function OrgPage() {
                       {d.department?.name || departments.find((x) => x.id === d.departmentId)?.name || '—'}
                     </td>
                     <td className="px-5 py-3 text-right">
-                      {hasRole('ADMIN') && (
-                        <button className="text-sm text-red-600 hover:text-red-700" onClick={() => remove('designations', d.id)}>Delete</button>
+                      {canManage && (
+                        <div className="inline-flex items-center gap-3">
+                          <button className="text-sm text-brand-600 hover:text-brand-700" onClick={() => edit('designations', d)}>Edit</button>
+                          <button className="text-sm text-red-600 hover:text-red-700" onClick={() => remove('designations', d.id)}>Delete</button>
+                        </div>
                       )}
                     </td>
                   </tr>

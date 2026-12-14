@@ -22,41 +22,83 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import toast from 'react-hot-toast';
+import api from '../api/client';
 
 const primaryNav = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
-  { to: '/employees', label: 'Employees', icon: Users, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER'] },
-  { to: '/attendance', label: 'Attendance', icon: Calendar, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
-  { to: '/overtime', label: 'Overtime', icon: CalendarDays, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
-  { to: '/leave', label: 'Leave', icon: CalendarDays, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
-  { to: '/salary', label: 'Salary', icon: Wallet, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER'] },
-  { to: '/payroll', label: 'Payroll', icon: FileText, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER'] },
-  { to: '/payslips', label: 'Payslips', icon: FileText, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
-  { to: '/performance', label: 'Performance', icon: BarChart3, roles: ['ADMIN', 'HR', 'EMPLOYEE'] },
-  { to: '/holidays', label: 'Holidays', icon: TreePine, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
-  { to: '/audit', label: 'Audit', icon: Shield, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER'] },
-  { to: '/reports-analytics', label: 'Reports & Analytics', icon: Download, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER'] },
-  { to: '/reports', label: 'Reports & Concerns', icon: ClipboardList, roles: ['ADMIN', 'HR', 'PAYROLL_MANAGER', 'EMPLOYEE'] },
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, always: true },
+  { to: '/employees', label: 'Employees', icon: Users, permissions: ['EMPLOYEE_VIEW', 'EMPLOYEE_CREATE', 'EMPLOYEE_EDIT'] },
+  { to: '/time-leave', label: 'Time & Leave', icon: Calendar, permissions: ['ATTENDANCE_VIEW', 'ATTENDANCE_EDIT', 'LEAVE_VIEW', 'LEAVE_REQUEST', 'LEAVE_MANAGE', 'LEAVE_APPROVE', 'OVERTIME_VIEW', 'OVERTIME_REQUEST', 'OVERTIME_MANAGE'] },
+  { to: '/salary', label: 'Salary', icon: Wallet, permissions: ['SALARY_VIEW', 'SALARY_EDIT'], managementOnly: true },
+  { to: '/payroll', label: 'Payroll', icon: FileText, permissions: ['PAYROLL_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK', 'PAYSLIP_VIEW', 'PAYMENT_VIEW'] },
+  { to: '/admin/payroll-setup', label: 'Payroll Setup', icon: Wallet, permissions: ['PAYROLL_CONFIG_VIEW'] },
+  { to: '/performance', label: 'Performance', icon: BarChart3, permissions: ['PERFORMANCE_VIEW', 'PERFORMANCE_MANAGE'] },
+  { to: '/holidays', label: 'Company Calendar', icon: TreePine, permissions: ['HOLIDAY_VIEW', 'HOLIDAY_MANAGE'] },
+  { to: '/audit', label: 'Audit', icon: Shield, permissions: ['AUDIT_VIEW'] },
+  { to: '/reports-analytics', label: 'Reports & Analytics', icon: Download, permissions: ['ANALYTICS_VIEW', 'REPORT_EXPORT'] },
+  { to: '/reports', label: 'Reports & Concerns', icon: ClipboardList, permissions: ['REPORT_CREATE', 'REPORT_VIEW_OWN', 'REPORT_VIEW_ASSIGNED', 'REPORT_VIEW_ALL', 'REPORT_COMMENT', 'REPORT_UPDATE', 'REPORT_ASSIGN', 'REPORT_RESOLVE', 'REPORT_CLOSE'] },
 ];
 
 const adminTabs = [
+  { to: '/admin', label: 'Overview' },
   { to: '/admin/account-limits', label: 'Account Limits' },
   { to: '/admin/company', label: 'Company Profile' },
   { to: '/admin/organization', label: 'Organization' },
   { to: '/admin/users', label: 'Users' },
+  { to: '/admin/account-linking', label: 'Account Linking' },
+  { to: '/admin/profile-changes', label: 'Profile Change Requests' },
   { to: '/admin/permissions', label: 'Permissions' },
   { to: '/admin/records', label: 'Admin Records' },
+  { to: '/admin/payroll-setup', label: 'Payroll Setup' },
 ];
 
 export default function AppLayout() {
-  const { user, logout, hasRole } = useAuth();
+  const { user, logout, hasRole, hasAnyPermission } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [company, setCompany] = useState(null);
+  const [workCounts, setWorkCounts] = useState({});
   const profileRef = useRef(null);
 
   const isAdminSection = location.pathname.startsWith('/admin');
+  const logoUrl = company?.logoUrl
+    ? (company.logoUrl.startsWith('http') ? company.logoUrl : `${String(api.defaults.baseURL || '/api').replace(/\/api\/?$/, '')}${company.logoUrl}`)
+    : null;
+
+  useEffect(() => {
+    let active = true;
+    api.get('/settings').then(({ data }) => {
+      if (!active) return;
+      const settings = data || {};
+      const dark = settings.theme === 'dark' || (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.classList.toggle('dark', dark);
+      document.documentElement.style.setProperty('--brand-accent', settings.accentColor || '#2563eb');
+      document.documentElement.dataset.fontScale = settings.fontScale || 'normal';
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadCompany = () => api.get('/company').then(({ data }) => { if (active) setCompany(data || null); }).catch(() => {});
+    loadCompany();
+    window.addEventListener('payrollpro:company-updated', loadCompany);
+    return () => {
+      active = false;
+      window.removeEventListener('payrollpro:company-updated', loadCompany);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => api.get('/work-queue/counts').then(({ data }) => { if (active) setWorkCounts(data || {}); }).catch(() => {});
+    const handleCountsChanged = () => refresh();
+    refresh();
+    window.addEventListener('payrollpro:notifications-changed', handleCountsChanged);
+    const timer = window.setInterval(refresh, 30000);
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener('payrollpro:notifications-changed', handleCountsChanged); };
+  }, []);
 
   useEffect(() => {
     const onClick = (e) => {
@@ -81,7 +123,8 @@ export default function AppLayout() {
     navigate('/login');
   };
 
-  const visible = primaryNav.filter((item) => hasRole(...item.roles));
+  const visible = primaryNav.filter((item) => (!item.managementOnly || !hasRole('EMPLOYEE')) && (item.always || hasAnyPermission(...(item.permissions || []))));
+  const getNavCount = (to) => to === '/time-leave' ? (workCounts.attendance || 0) + (workCounts.leave || 0) + (workCounts.overtime || 0) : to === '/payroll' ? (hasRole('EMPLOYEE') ? workCounts.myPay || 0 : (workCounts.payroll || 0) + (workCounts.payments || 0)) : to === '/salary' ? workCounts.salary || 0 : to === '/reports' ? workCounts.reports || 0 : 0;
 
   const displayName = user?.employee
     ? `${user.employee.firstName} ${user.employee.lastName}`
@@ -106,24 +149,24 @@ export default function AppLayout() {
         }`}
       >
         {/* Top: logo (fixed) */}
-        <div className="shrink-0 flex items-center gap-3 px-5 py-5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-600 text-sm font-bold text-white shadow-sm">
-            P
+        <NavLink to="/" title="Go to Dashboard" className="shrink-0 flex items-center gap-3 px-5 py-5 hover:opacity-90">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-white/10 shadow-sm">
+            {logoUrl ? <img src={logoUrl} alt={`${company?.companyName || 'Company'} logo`} className="h-full w-full object-contain p-1" onError={(e) => { e.currentTarget.style.display = 'none'; }} /> : <span className="text-sm font-bold text-white">{(company?.companyName || 'P').slice(0, 1).toUpperCase()}</span>}
           </div>
-          <div>
-            <div className="text-[15px] font-semibold text-white leading-tight">PayrollPro</div>
+          <div className="min-w-0">
+            <div className="truncate text-[14px] font-semibold text-white leading-tight">{company?.companyName || 'PayrollPro'}</div>
             <div className="text-[11px] text-slate-400 leading-tight">Enterprise HR Suite</div>
           </div>
-          <button className="ml-auto lg:hidden text-slate-400" onClick={() => setSidebarOpen(false)}>
-            <X className="h-5 w-5" />
-          </button>
-        </div>
+        </NavLink>
+        <button className="absolute right-4 top-6 ml-auto lg:hidden text-slate-400" onClick={() => setSidebarOpen(false)}>
+          <X className="h-5 w-5" />
+        </button>
 
         {/* User card (fixed) */}
         <div className="shrink-0 mx-3 mb-3 rounded-xl bg-slate-800/80 px-3 py-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-700 text-slate-200">
-              <User className="h-4 w-4" />
+            <div className="flex h-9 w-9 items-center justify-center overflow-hidden rounded-full bg-slate-700 text-slate-200">
+              {user?.employee?.profilePhotoUrl ? <img src={user.employee.profilePhotoUrl.startsWith('http') ? user.employee.profilePhotoUrl : `${String(api.defaults.baseURL || '/api').replace(/\/api\/?$/, '')}${user.employee.profilePhotoUrl}`} alt="Profile" className="h-full w-full object-cover" /> : <User className="h-4 w-4" />}
             </div>
             <div className="min-w-0">
               <p className="truncate text-sm font-medium text-white">{displayName}</p>
@@ -148,13 +191,14 @@ export default function AppLayout() {
               }
             >
               <item.icon className="h-[18px] w-[18px] shrink-0 opacity-80" />
-              {item.label}
+              <span className="min-w-0 flex-1 truncate">{hasRole('EMPLOYEE') && item.to === '/payroll' ? 'My Pay' : item.label}</span>
+              {Number(getNavCount(item.to) || 0) > 0 && <span className="min-w-[20px] rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[10px] font-semibold text-white">{getNavCount(item.to)}</span>}
             </NavLink>
           ))}
 
           {hasRole('ADMIN') && (
             <NavLink
-              to="/admin/organization"
+              to="/admin"
               className={() =>
                 `flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13.5px] font-medium transition ${
                   isAdminSection
@@ -164,7 +208,31 @@ export default function AppLayout() {
               }
             >
               <Shield className="h-[18px] w-[18px] shrink-0 opacity-80" />
-              Administration
+              <span className="flex-1">Administration</span>
+              {Number(workCounts.accountLinks || 0) > 0 && <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">{workCounts.accountLinks}</span>}
+            </NavLink>
+          )}
+          {hasRole('HR') && (
+            <NavLink
+              to="/admin/profile-changes"
+              className={({ isActive }) => `flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13.5px] font-medium transition ${isActive ? 'bg-slate-800 text-white' : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'}`}
+            >
+              <Users className="h-[18px] w-[18px] shrink-0 opacity-80" />
+              Profile Change Requests
+              {Number(workCounts.profileChanges || 0) > 0 && <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-semibold text-white">{workCounts.profileChanges}</span>}
+            </NavLink>
+          )}
+          {hasRole('HR') && (
+            <NavLink
+              to="/admin/organization"
+              className={({ isActive }) =>
+                `flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13.5px] font-medium transition ${
+                  isActive ? 'bg-slate-800 text-white' : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                }`
+              }
+            >
+              <TreePine className="h-[18px] w-[18px] shrink-0 opacity-80" />
+              Organization
             </NavLink>
           )}
         </nav>
@@ -226,6 +294,7 @@ export default function AppLayout() {
             className="relative rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
           >
             <Bell className="h-5 w-5" />
+            {Number(workCounts.unreadNotifications || 0) > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-[17px] rounded-full bg-rose-500 px-1 text-center text-[10px] font-bold leading-[17px] text-white">{workCounts.unreadNotifications > 99 ? '99+' : workCounts.unreadNotifications}</span>}
           </NavLink>
 
           {/* Profile dropdown */}
@@ -235,8 +304,8 @@ export default function AppLayout() {
               onClick={() => setProfileOpen((o) => !o)}
               className="flex items-center gap-2 rounded-lg py-1.5 pl-1.5 pr-2 hover:bg-slate-50"
             >
-              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-200 text-slate-600">
-                <User className="h-4 w-4" />
+              <div className="flex h-8 w-8 items-center justify-center overflow-hidden rounded-full bg-slate-200 text-slate-600">
+                {user?.employee?.profilePhotoUrl ? <img src={user.employee.profilePhotoUrl.startsWith('http') ? user.employee.profilePhotoUrl : `${String(api.defaults.baseURL || '/api').replace(/\/api\/?$/, '')}${user.employee.profilePhotoUrl}`} alt="Profile" className="h-full w-full object-cover" /> : <User className="h-4 w-4" />}
               </div>
               <div className="hidden text-left sm:block">
                 <p className="text-sm font-medium text-slate-800 leading-tight">{displayName}</p>
@@ -299,6 +368,7 @@ export default function AppLayout() {
                 <NavLink
                   key={tab.to}
                   to={tab.to}
+                  end={tab.to === '/admin'}
                   className={({ isActive }) =>
                     `whitespace-nowrap rounded-lg px-3.5 py-1.5 text-sm font-medium transition ${
                       isActive

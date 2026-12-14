@@ -1,175 +1,285 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
+import PayslipsPage from './PayslipsPage';
+import { formatNPR } from '../../lib/format';
+
+const paymentStatus = {
+  PROCESSING: 'Processing',
+  EVIDENCE_SUBMITTED: 'Evidence submitted',
+  VERIFIED: 'Verified',
+  EMPLOYEE_CONFIRMED: 'Employee confirmed',
+  DISPUTED: 'Disputed',
+  FAILED: 'Failed',
+  REVERSED: 'Reversed',
+  RECONCILED: 'Reconciled',
+};
+const money = (value) => formatNPR(value);
 
 export default function PayrollPage() {
-  const { hasRole } = useAuth();
+  const { user, hasPermission, hasRole } = useAuth();
+  const [searchParams] = useSearchParams();
+  const employeeView = hasRole('EMPLOYEE');
+  const canViewPayrollWorkspace = ['PAYROLL_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK'].some((code) => hasPermission(code));
+  const canViewPayments = ['PAYMENT_VIEW', 'PAYMENT_INITIATE', 'PAYMENT_VERIFY', 'PAYMENT_RECONCILE'].some((code) => hasPermission(code));
+  const tabs = employeeView
+    ? [
+        ...(hasPermission('SALARY_VIEW') ? [{ id: 'compensation', label: 'My Compensation' }] : []),
+        ...(hasPermission('PAYSLIP_VIEW') ? [{ id: 'payslips', label: 'Payslips' }] : []),
+        ...(canViewPayments ? [{ id: 'payments', label: 'Payment History' }] : []),
+      ]
+    : [
+        ...(canViewPayrollWorkspace ? [{ id: 'overview', label: 'Overview' }, { id: 'runs', label: 'Payroll Runs' }] : []),
+        ...(hasPermission('PAYSLIP_VIEW') ? [{ id: 'payslips', label: 'Payslips' }] : []),
+        ...(canViewPayments ? [{ id: 'payments', label: 'Payments & Reconciliation' }] : []),
+      ];
+  const tabIds = tabs.map((item) => item.id).join('|');
   const [periods, setPeriods] = useState([]);
+  const [payments, setPayments] = useState([]);
+  const [mySalary, setMySalary] = useState(null);
+  const [myContributions, setMyContributions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
+  const [activeTab, setActiveTab] = useState(employeeView ? 'compensation' : 'overview');
   const [year, setYear] = useState(new Date().getFullYear());
   const [month, setMonth] = useState(new Date().getMonth() + 1);
+  const [payPeriod, setPayPeriod] = useState(null);
+  const [partialRecord, setPartialRecord] = useState(null);
+  const [partialAmount, setPartialAmount] = useState('');
+  const [partialMethod, setPartialMethod] = useState('BANK_TRANSFER');
+  const [partialRef, setPartialRef] = useState('');
+  const [partialNotes, setPartialNotes] = useState('');
+  const [method, setMethod] = useState('BANK_TRANSFER');
+  const [batchRef, setBatchRef] = useState('');
+  const [batchNotes, setBatchNotes] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [actionDialog, setActionDialog] = useState(null);
+  const [actionForm, setActionForm] = useState({ reason: '', reference: '', outcome: 'PAYMENT_CONFIRMED', note: '' });
+  const [statementFrom, setStatementFrom] = useState(`${new Date().getFullYear()}-01-01`);
+  const [statementTo, setStatementTo] = useState(new Date().toISOString().slice(0, 10));
+  const [statementSections, setStatementSections] = useState(['salary', 'tax', 'ssf', 'pf', 'other', 'payments']);
+  const [statementBusy, setStatementBusy] = useState(false);
 
-  const load = () => {
+  const load = async () => {
     setLoading(true);
-    api
-      .get('/payroll')
-      .then(({ data }) => setPeriods(Array.isArray(data) ? data : data.data || []))
-      .catch((err) => toast.error(getError(err)))
-      .finally(() => setLoading(false));
+    try {
+      const canViewPayments = hasPermission('PAYMENT_VIEW') || hasPermission('PAYMENT_INITIATE') || hasPermission('PAYMENT_VERIFY') || hasPermission('PAYMENT_RECONCILE');
+      const [payrollResult, paymentResult, salaryResult, contributionResult] = await Promise.all([
+        api.get('/payroll'),
+        canViewPayments ? api.get('/payments') : Promise.resolve({ data: [] }),
+        employeeView ? api.get('/salary') : Promise.resolve({ data: [] }),
+        employeeView ? api.get('/payroll-contributions') : Promise.resolve({ data: [] }),
+      ]);
+      setPeriods(Array.isArray(payrollResult.data) ? payrollResult.data : payrollResult.data?.data || []);
+      setPayments(Array.isArray(paymentResult.data) ? paymentResult.data : []);
+      setMySalary(Array.isArray(salaryResult.data) ? salaryResult.data[0] || null : null);
+      setMyContributions(Array.isArray(contributionResult.data) ? contributionResult.data : []);
+    } catch (err) { toast.error(getError(err)); }
+    finally { setLoading(false); }
   };
-
-  useEffect(() => {
-    load();
-  }, []);
+  useEffect(() => { load(); }, []);
+  useEffect(() => { const tab = searchParams.get('tab'); if (tab && tabs.some((item) => item.id === tab)) setActiveTab(tab); }, [searchParams, tabIds]);
+  useEffect(() => { if (!tabs.some((item) => item.id === activeTab)) setActiveTab(tabs[0]?.id || (employeeView ? 'compensation' : 'overview')); }, [tabIds, activeTab]);
 
   const processPayroll = async () => {
     setProcessing(true);
-    try {
-      await api.post('/payroll/process', { year, month });
-      toast.success('Payroll processed');
-      load();
-    } catch (err) {
-      toast.error(getError(err));
-    } finally {
-      setProcessing(false);
-    }
+    try { await api.post('/payroll/process', { year, month }); toast.success('Payroll processed'); await load(); }
+    catch (err) { toast.error(getError(err)); }
+    finally { setProcessing(false); }
   };
 
   const action = async (id, endpoint, label) => {
-    try {
-      await api.post(`/payroll/${id}/${endpoint}`);
-      toast.success(label);
-      load();
-    } catch (err) {
-      toast.error(getError(err));
-    }
+    try { await api.post(`/payroll/${id}/${endpoint}`); toast.success(label); await load(); }
+    catch (err) { toast.error(getError(err)); }
   };
 
-  const statusColor = (s) => {
-    const map = {
-      DRAFT: 'bg-slate-100 text-slate-600',
-      PROCESSED: 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300',
-      HR_APPROVED: 'bg-indigo-100 text-indigo-800',
-      ADMIN_APPROVED: 'bg-purple-100 text-purple-800',
-      PAID: 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300',
-      LOCKED: 'bg-slate-800 text-white',
-    };
-    return map[s] || 'bg-slate-100 text-slate-600';
+  const initiateBatch = async (event) => {
+    event.preventDefault();
+    if (!payPeriod) return;
+    setSubmitting(true);
+    try {
+      const { data } = await api.post(`/payroll/${payPeriod.id}/pay`, { method, transactionRef: batchRef, notes: batchNotes });
+      toast.success(`${data.paymentsCreated} employee payment records initiated. They are not yet marked paid.`);
+      setPayPeriod(null); setBatchRef(''); setBatchNotes(''); await load(); setActiveTab('payments');
+    } catch (err) { toast.error(getError(err)); }
+    finally { setSubmitting(false); }
   };
+
+  const initiatePartial = async (event) => {
+    event.preventDefault(); if (!partialRecord) return;
+    setSubmitting(true);
+    try { await api.post(`/payroll-records/${partialRecord.id}/payments`, { amount: Number(partialAmount), method: partialMethod, transactionRef: partialRef, notes: partialNotes }); toast.success('Additional payment recorded as processing; it still needs evidence and verification.'); setPartialRecord(null); setPartialAmount(''); setPartialRef(''); setPartialNotes(''); await load(); }
+    catch (err) { toast.error(getError(err)); }
+    finally { setSubmitting(false); }
+  };
+
+  const uploadEvidence = async (paymentId, file) => {
+    if (!file) return;
+    const form = new FormData(); form.append('evidence', file);
+    try { await api.post(`/payments/${paymentId}/evidence`, form, { headers: { 'Content-Type': 'multipart/form-data' } }); toast.success('Payment evidence uploaded'); await load(); }
+    catch (err) { toast.error(getError(err)); }
+  };
+
+  const openPaymentAction = (type, payment) => {
+    setActionForm({ reason: '', reference: '', outcome: 'PAYMENT_CONFIRMED', note: '' });
+    setActionDialog({ type, payment });
+  };
+
+  const submitPaymentAction = async (event) => {
+    event.preventDefault();
+    if (!actionDialog) return;
+    const { type, payment } = actionDialog;
+    const reason = actionForm.reason.trim();
+    try {
+      if (type === 'VERIFY') await api.post(`/payments/${payment.id}/verify`, { note: actionForm.note.trim() });
+      if (type === 'DISPUTE') await api.post(`/payments/${payment.id}/dispute`, { reason });
+      if (type === 'RECONCILE') await api.post(`/payments/${payment.id}/reconcile`, { bankReference: actionForm.reference.trim() });
+      if (type === 'REVERSE') await api.post(`/payments/${payment.id}/reverse`, { reason, reversalReference: actionForm.reference.trim() });
+      if (type === 'RESOLVE') {
+        const dispute = payment.disputes?.find((d) => d.status === 'OPEN');
+        if (!dispute) throw new Error('No open dispute was found for this payment');
+        await api.post(`/payments/${payment.id}/disputes/${dispute.id}/resolve`, { outcome: actionForm.outcome, resolution: reason });
+      }
+      toast.success(({ VERIFY: 'Payment independently verified', DISPUTE: 'Payment dispute submitted', RECONCILE: 'Payment reconciled', REVERSE: 'Payment reversed; original history retained', RESOLVE: 'Dispute investigation saved' })[type]);
+      setActionDialog(null);
+      await load();
+    } catch (err) { toast.error(getError(err)); }
+  };
+
+  const downloadStatement = async () => {
+    if (!statementFrom || !statementTo || statementFrom > statementTo) { toast.error('Choose a valid custom date range'); return; }
+    if (!statementSections.length) { toast.error('Select at least one statement section'); return; }
+    setStatementBusy(true);
+    try {
+      const { data } = await api.get('/payroll-statements/pdf', { params: { period: 'custom', from: statementFrom, to: statementTo, sections: statementSections.join(','), recorded: 'recorded' }, responseType: 'blob' });
+      const url = URL.createObjectURL(data);
+      const link = document.createElement('a'); link.href = url; link.download = `payroll-statement-${statementFrom}-to-${statementTo}.pdf`; document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+      toast.success('Recorded salary and contribution statement downloaded');
+    } catch (err) { toast.error(getError(err)); }
+    finally { setStatementBusy(false); }
+  };
+
+  const downloadEvidence = async (paymentId, evidence) => {
+    try {
+      const { data } = await api.get(`/payments/${paymentId}/evidence/${evidence.id}/download`, { responseType: 'blob' });
+      const url = URL.createObjectURL(data);
+      const anchor = document.createElement('a'); anchor.href = url; anchor.download = evidence.fileName || 'payment-evidence'; document.body.appendChild(anchor); anchor.click(); anchor.remove(); URL.revokeObjectURL(url);
+    } catch (err) { toast.error(getError(err)); }
+  };
+
+  const totals = useMemo(() => {
+    const records = periods.flatMap((p) => p.records || []);
+    return { gross: records.reduce((sum, r) => sum + Number(r.gross || 0), 0), net: records.reduce((sum, r) => sum + Number(r.net || 0), 0), disputed: payments.filter((p) => p.status === 'DISPUTED').length, outstanding: payments.filter((p) => ['PROCESSING', 'EVIDENCE_SUBMITTED'].includes(p.status)).length };
+  }, [periods, payments]);
+
+  const paymentGroups = useMemo(() => {
+    const grouped = new Map();
+    for (const payment of payments) {
+      const period = payment.payrollRecord?.period;
+      const key = period ? `${period.year}-${String(period.month).padStart(2, '0')}` : 'Unknown period';
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(payment);
+    }
+    return [...grouped.entries()].sort(([a], [b]) => b.localeCompare(a)).map(([key, rows]) => ({ key, rows }));
+  }, [payments]);
+
+  const actionTitle = actionDialog ? ({ VERIFY: 'Independent payment verification', DISPUTE: 'Report payment not received', RECONCILE: 'Reconcile payment', REVERSE: 'Reverse payment', RESOLVE: 'Resolve payment dispute' }[actionDialog.type] || 'Payment action') : '';
+  // Salary structures are stored in their entered basis. Show annual fixed
+  // compensation as monthly equivalents on the employee's My Pay page.
+  const basicDivisor = (mySalary?.basicSalaryBasis || mySalary?.salaryBasis) === 'ANNUAL' ? 12 : 1;
+  const allowanceDivisor = (mySalary?.allowancesSalaryBasis || mySalary?.salaryBasis) === 'ANNUAL' ? 12 : 1;
+  const monthlySalary = mySalary ? {
+    basicSalary: Number(mySalary.basicSalary || 0) / basicDivisor,
+    housingAllowance: Number(mySalary.housingAllowance || 0) / allowanceDivisor,
+    transportAllowance: Number(mySalary.transportAllowance || 0) / allowanceDivisor,
+    otherAllowance: Number(mySalary.otherAllowance || 0) / allowanceDivisor,
+    overtimeRate: Number(mySalary.overtimeRate || 0),
+  } : null;
+
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl font-bold">Payroll</h1>
-          <p className="text-sm text-slate-500">Process → HR → Admin → Pay → Lock</p>
+          <h1 className="text-2xl font-bold">{employeeView ? 'My Pay' : 'Payroll'}</h1>
+          <p className="text-sm text-slate-500">{employeeView ? 'Your salary statements, payment evidence and receipt history.' : 'Payroll processing, approvals, payment evidence and reconciliation.'}</p>
         </div>
-        {hasRole('PAYROLL_MANAGER', 'ADMIN') && (
+        {!employeeView && hasPermission('PAYROLL_PROCESS') && activeTab === 'runs' && (
           <div className="flex flex-wrap items-end gap-2">
-            <div>
-              <label className="label">Year</label>
-              <input
-                type="number"
-                className="input w-24"
-                value={year}
-                onChange={(e) => setYear(Number(e.target.value))}
-              />
-            </div>
-            <div>
-              <label className="label">Month</label>
-              <input
-                type="number"
-                min={1}
-                max={12}
-                className="input w-20"
-                value={month}
-                onChange={(e) => setMonth(Number(e.target.value))}
-              />
-            </div>
-            <button className="btn-primary" disabled={processing} onClick={processPayroll}>
-              {processing ? 'Processing…' : 'Process payroll'}
-            </button>
+            <div><label className="label">Year</label><input type="number" className="input w-24" value={year} onChange={(e) => setYear(Number(e.target.value))} /></div>
+            <div><label className="label">Month</label><input type="number" min={1} max={12} className="input w-20" value={month} onChange={(e) => setMonth(Number(e.target.value))} /></div>
+            <button className="btn-primary" disabled={processing} onClick={processPayroll}>{processing ? 'Processing…' : 'Process payroll'}</button>
           </div>
         )}
       </div>
 
-      <div className="card overflow-hidden p-0">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500 dark:border-slate-800 dark:bg-slate-900/50">
-            <tr>
-              <th className="px-4 py-3">Period</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3">Records</th>
-              <th className="px-4 py-3">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {loading ? (
-              <tr>
-                <td colSpan={4} className="px-4 py-12 text-center text-slate-400">
-                  Loading…
-                </td>
-              </tr>
-            ) : periods.length === 0 ? (
-              <tr>
-                <td colSpan={4} className="px-4 py-12 text-center text-slate-400">
-                  No payroll periods yet
-                </td>
-              </tr>
-            ) : (
-              periods.map((p) => (
-                <tr key={p.id}>
-                  <td className="px-4 py-3 font-medium">
-                    {p.year}-{String(p.month).padStart(2, '0')}
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className={`badge ${statusColor(p.status)}`}>{p.status}</span>
-                  </td>
-                  <td className="px-4 py-3">{p._count?.records ?? p.records?.length ?? '—'}</td>
-                  <td className="px-4 py-3">
-                    <div className="flex flex-wrap gap-2">
-                      {p.status === 'PROCESSED' && hasRole('HR', 'ADMIN') && (
-                        <button
-                          className="btn-secondary text-xs"
-                          onClick={() => action(p.id, 'hr-approve', 'HR approved')}
-                        >
-                          HR Approve
-                        </button>
-                      )}
-                      {p.status === 'HR_APPROVED' && hasRole('ADMIN') && (
-                        <button
-                          className="btn-secondary text-xs"
-                          onClick={() => action(p.id, 'admin-approve', 'Admin approved')}
-                        >
-                          Admin Approve
-                        </button>
-                      )}
-                      {p.status === 'ADMIN_APPROVED' && hasRole('PAYROLL_MANAGER', 'ADMIN') && (
-                        <button
-                          className="btn-secondary text-xs"
-                          onClick={() => action(p.id, 'pay', 'Marked paid')}
-                        >
-                          Mark Paid
-                        </button>
-                      )}
-                      {p.status === 'PAID' && hasRole('PAYROLL_MANAGER', 'ADMIN') && (
-                        <button
-                          className="btn-secondary text-xs"
-                          onClick={() => action(p.id, 'lock', 'Locked')}
-                        >
-                          Lock
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+      <div className="flex gap-1 overflow-x-auto border-b border-slate-200">
+        {tabs.map((tab) => <button key={tab.id} onClick={() => setActiveTab(tab.id)} className={`whitespace-nowrap border-b-2 px-4 py-2.5 text-sm font-medium ${activeTab === tab.id ? 'border-blue-600 text-blue-700' : 'border-transparent text-slate-500 hover:text-slate-800'}`}>{tab.label}</button>)}
       </div>
+
+      {activeTab === 'overview' && !employeeView && (
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="card"><p className="text-sm text-slate-500">Gross payroll in loaded periods</p><p className="mt-2 text-xl font-semibold">{money(totals.gross)}</p></div>
+          <div className="card"><p className="text-sm text-slate-500">Net payroll in loaded periods</p><p className="mt-2 text-xl font-semibold">{money(totals.net)}</p></div>
+          <div className="card"><p className="text-sm text-slate-500">Payments awaiting verification</p><p className="mt-2 text-xl font-semibold">{totals.outstanding}</p></div>
+          <div className="card"><p className="text-sm text-slate-500">Payment disputes</p><p className="mt-2 text-xl font-semibold">{totals.disputed}</p></div>
+          <div className="card sm:col-span-2 xl:col-span-4"><h2 className="font-semibold">Payroll control stages</h2><p className="mt-2 text-sm text-slate-600">Payroll calculated → authorized review → Admin approval → individual payments initiated → evidence uploaded → independent verification → employee confirmation / dispute → bank reconciliation → period lock.</p><p className="mt-2 text-xs text-amber-700">An approved payroll is not considered paid merely because a payment batch was initiated. Payment records must be verified against evidence first.</p></div>
+        </div>
+      )}
+
+      {activeTab === 'runs' && !employeeView && (
+        <div className="card overflow-hidden p-0">
+          <table className="w-full text-left text-sm"><thead className="border-b bg-slate-50 text-xs uppercase text-slate-500"><tr><th className="px-4 py-3">Period</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Employees</th><th className="px-4 py-3">Actions</th></tr></thead><tbody className="divide-y">
+            {loading ? <tr><td colSpan={4} className="px-4 py-12 text-center text-slate-400">Loading…</td></tr> : periods.length === 0 ? <tr><td colSpan={4} className="px-4 py-12 text-center text-slate-400">No payroll periods yet</td></tr> : periods.map((p) => <tr key={p.id}><td className="px-4 py-3 font-medium">{p.year}-{String(p.month).padStart(2, '0')}</td><td className="px-4 py-3"><span className="badge">{p.status}</span></td><td className="px-4 py-3"><details><summary className="cursor-pointer text-blue-700 underline">{p._count?.records ?? p.records?.length ?? 0} employees</summary><div className="mt-2 min-w-[260px] space-y-2">{(p.records || []).map((record) => { const paid = (record.payments || []).filter((x) => !['FAILED','REVERSED'].includes(x.status)).reduce((sum, x) => sum + Number(x.amount), 0); const remaining = Math.max(0, Number(record.net || 0) - paid); return <div key={record.id} className="flex items-center justify-between gap-3 border-t pt-2"><div><p className="text-xs font-medium">{record.employee?.firstName} {record.employee?.lastName}</p><p className="text-[11px] text-slate-500">Gross {money(record.gross)} · Net {money(record.net)} · Remaining {money(remaining)}</p><p className="text-[11px] text-slate-500">Employee deductions: tax {money(record.tax)} · SSF {money(record.employeeSSF)} · PF {money(record.employeePF)} · other {money(Number(record.otherDeductions || 0) + Number(record.unpaidLeaveDeduction || 0))}</p><p className="text-[11px] text-slate-500">Employer contributions: SSF {money(record.employerSSF)} · PF {money(record.employerPF)} · other {money(record.employerOtherContributions)}</p></div>{remaining > 0 && p.status === 'ADMIN_APPROVED' && hasPermission('PAYROLL_PAY') && <button className="btn-secondary text-xs" onClick={() => { setPartialRecord({ id: record.id, employee: record.employee, period: p, remaining }); setPartialAmount(String(remaining.toFixed(2))); }}>Pay</button>}</div>; })}</div></details></td><td className="px-4 py-3"><div className="flex flex-wrap gap-2">
+              {p.status === 'PROCESSING' && hasPermission('PAYROLL_PROCESS') && <button className="btn-secondary text-xs" onClick={() => { setYear(p.year); setMonth(p.month); api.post('/payroll/process', { year: p.year, month: p.month }).then(() => { toast.success('Payroll processing resumed'); load(); }).catch((err) => toast.error(getError(err))); }}>Resume processing</button>}
+              {p.status === 'PROCESSED' && hasPermission('PAYROLL_APPROVE') && <button className="btn-secondary text-xs" onClick={() => action(p.id, 'hr-approve', 'Payroll review approval saved')}>Approve (review stage)</button>}
+              {p.status === 'HR_APPROVED' && hasRole('ADMIN') && <button className="btn-secondary text-xs" onClick={() => action(p.id, 'admin-approve', 'Admin approved')}>Admin Approve</button>}
+              {p.status === 'ADMIN_APPROVED' && hasPermission('PAYROLL_PAY') && !payments.some((payment) => payment.payrollRecord?.periodId === p.id && !['FAILED', 'REVERSED'].includes(payment.status)) && <button className="btn-primary text-xs" onClick={() => setPayPeriod(p)}>Initiate payments</button>}
+              {p.status === 'LOCKED' && <span className="text-xs text-slate-500">Locked · read only</span>}
+              {p.status === 'PAID' && hasPermission('PAYROLL_LOCK') && <button className="btn-secondary text-xs" onClick={() => action(p.id, 'lock', 'Payroll period locked')}>Lock period</button>}
+            </div></td></tr>)}
+          </tbody></table>
+        </div>
+      )}
+
+      {activeTab === 'compensation' && employeeView && (
+        <div className="space-y-4">
+          {!mySalary ? <div className="card text-sm text-slate-500">Your current salary structure is not available yet. Contact HR to confirm your employee profile and salary setup.</div> : <>
+            <div className="card"><div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-semibold">Current salary structure</h2><p className="text-xs text-slate-500">Read-only · Effective {mySalary.effectiveFrom ? new Date(mySalary.effectiveFrom).toLocaleDateString() : '—'} · {mySalary.basicSalaryBasis === 'ANNUAL' || mySalary.allowancesSalaryBasis === 'ANNUAL' ? 'Monthly equivalent using each component basis' : 'Monthly salary'}</p></div><span className="badge">Active</span></div><div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{[['Basic salary', monthlySalary.basicSalary], ['Housing allowance', monthlySalary.housingAllowance], ['Transport allowance', monthlySalary.transportAllowance], ['Other allowance', monthlySalary.otherAllowance], ['Total monthly fixed earnings', monthlySalary.basicSalary + monthlySalary.housingAllowance + monthlySalary.transportAllowance + monthlySalary.otherAllowance], ['Overtime rate / hour', monthlySalary.overtimeRate]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 font-semibold">{money(value)}</p></div>)}</div></div>
+            <p className="text-xs text-slate-500">This view shows your current approved salary structure. Salary changes require the company's approval workflow and are not editable here.</p>
+          </>}
+          <section className="card space-y-3"><div><h2 className="font-semibold">Your statutory contribution history</h2><p className="text-xs text-slate-500">Employee deductions and employer contributions are shown separately. Deposited status reflects recorded remittance evidence.</p></div><div className="overflow-x-auto"><table className="w-full min-w-[650px] text-left text-sm"><thead className="border-b text-xs text-slate-500"><tr><th className="py-2">Period / Scheme</th><th>Employee contribution</th><th>Employer contribution</th><th>Status / Deposited</th></tr></thead><tbody>{myContributions.map((row) => { const deposited = (row.deposits || []).filter((d) => d.status === 'DEPOSITED').reduce((sum, d) => sum + Number(d.amount), 0); return <tr key={row.id} className="border-b"><td className="py-2">{row.payrollRecord?.period?.year}-{String(row.payrollRecord?.period?.month || '').padStart(2,'0')} · {row.label}</td><td>{money(row.employeeAmount)}</td><td>{money(row.employerAmount)}</td><td>{row.status} · {money(deposited)} deposited</td></tr>; })}{!myContributions.length && <tr><td colSpan={4} className="py-5 text-center text-slate-400">No contribution records have been recorded yet.</td></tr>}</tbody></table></div></section>
+          <section className="card space-y-3">
+            <div><h2 className="font-semibold">Download salary & contribution history</h2><p className="text-xs text-slate-500">Custom date range · recorded entries only. Unrecorded amounts are not shown as zero.</p></div>
+            <div className="grid gap-3 sm:grid-cols-2"><div><label className="label">From</label><input type="date" className="input" value={statementFrom} onChange={(e) => setStatementFrom(e.target.value)} /></div><div><label className="label">To</label><input type="date" className="input" value={statementTo} onChange={(e) => setStatementTo(e.target.value)} /></div></div>
+            <div><p className="label mb-2">Include sections</p><div className="grid gap-2 sm:grid-cols-3">{[['salary','Salary'],['tax','Income tax'],['ssf','SSF'],['pf','PF / EPF'],['other','Other additions & deductions'],['payments','Payments']].map(([key,label]) => <label key={key} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={statementSections.includes(key)} onChange={(e) => setStatementSections((old) => e.target.checked ? [...old,key] : old.filter((x) => x !== key))} />{label}</label>)}</div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-slate-500">Display mode: Recorded only</span><button className="btn-primary" disabled={statementBusy} onClick={downloadStatement}>{statementBusy ? 'Preparing PDF…' : 'Download PDF statement'}</button></div>
+          </section>
+        </div>
+      )}
+
+      {activeTab === 'payslips' && <PayslipsPage />}
+
+      {activeTab === 'payments' && (
+        <div className="space-y-4">
+          {!employeeView && <div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="font-semibold">Payment ledger</h2><p className="text-sm text-slate-500">Each transfer has its own evidence, verification and employee response history.</p></div><button className="btn-secondary text-sm" onClick={load}>Refresh records</button></div>}
+          <div className="space-y-3">{loading ? <div className="card p-8 text-center text-slate-400">Loading payment records…</div> : payments.length === 0 ? <div className="card p-8 text-center text-slate-400">No payment records have been initiated yet.</div> : paymentGroups.map((group) => <details key={group.key} className="card overflow-hidden p-0" open><summary className="flex cursor-pointer list-none items-center justify-between gap-3 bg-slate-50 px-4 py-3"><div><p className="font-semibold">Payroll {group.key}</p><p className="text-xs text-slate-500">{group.rows.length} employee payment record(s)</p></div><div className="text-xs text-slate-500">{group.rows.filter((p) => ['PROCESSING','EVIDENCE_SUBMITTED'].includes(p.status)).length} awaiting verification · {group.rows.filter((p) => p.status === 'DISPUTED').length} disputed</div></summary><div className="overflow-x-auto"><table className="w-full min-w-[900px] text-left text-sm"><thead className="border-b bg-white text-xs uppercase text-slate-500"><tr><th className="px-4 py-3">Employee</th><th className="px-4 py-3">Amount</th><th className="px-4 py-3">Method / Reference</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Evidence</th><th className="px-4 py-3">Actions</th></tr></thead><tbody className="divide-y">{group.rows.map((p) => {
+          const canVerify = hasPermission('PAYMENT_VERIFY') && ((p.initiatedBy?.role === 'ADMIN' && hasRole('PAYROLL_MANAGER')) || (p.initiatedBy?.role === 'PAYROLL_MANAGER' && hasRole('ADMIN')));
+          const canUpload = !employeeView && hasPermission('PAYMENT_INITIATE') && p.initiatedById === user?.id && ['PROCESSING','EVIDENCE_SUBMITTED'].includes(p.status);
+          const reserved = (p.payrollRecord?.payments || []).filter((x) => !['FAILED','REVERSED'].includes(x.status)).reduce((sum, x) => sum + Number(x.amount), 0);
+          const remaining = Math.max(0, Number(p.payrollRecord?.net || 0) - reserved);
+          return <tr key={p.id} className="align-top"><td className="px-4 py-3"><div className="font-medium">{p.payrollRecord?.employee ? `${p.payrollRecord.employee.firstName} ${p.payrollRecord.employee.lastName}` : 'My salary'}</div><div className="text-xs text-slate-500">{p.payrollRecord?.employee?.employeeCode || ''}</div><div className="mt-1 text-[11px] text-slate-400">Initiated by {p.initiatedBy?.email || '—'}</div></td><td className="px-4 py-3 font-semibold">{money(p.amount)}<div className="mt-1 text-[11px] font-normal text-slate-500">Remaining to initiate: {money(remaining)}</div></td><td className="px-4 py-3"><div>{p.method.replaceAll('_', ' ')}</div><div className="text-xs text-slate-500">{p.transactionRef || 'No transaction reference'}</div></td><td className="px-4 py-3"><span className={`badge ${p.status === 'DISPUTED' ? 'bg-rose-100 text-rose-700' : ['VERIFIED','EMPLOYEE_CONFIRMED','RECONCILED'].includes(p.status) ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>{paymentStatus[p.status] || p.status}</span><div className="mt-1 text-xs text-slate-500">{p.verifiedBy?.email ? `Verified by ${p.verifiedBy.email}` : 'Not independently verified'}</div>{['PROCESSING','EVIDENCE_SUBMITTED'].includes(p.status) && <div className="mt-1 text-[11px] text-amber-700">Initiated; not yet verified or confirmed by employee.</div>}</td><td className="px-4 py-3"><div className="space-y-1">{(p.evidence || []).map((e) => <button key={e.id} type="button" className="block text-left text-xs text-blue-700 underline" onClick={() => downloadEvidence(p.id, e)}>{e.fileName}</button>)}{canUpload && <label className="block cursor-pointer text-xs text-blue-700">+ Upload evidence<input type="file" accept="application/pdf,image/jpeg,image/png,image/webp" className="hidden" onChange={(e) => uploadEvidence(p.id, e.target.files?.[0])} /></label>}</div></td><td className="px-4 py-3"><div className="flex flex-wrap gap-1">{employeeView && ['VERIFIED','RECONCILED'].includes(p.status) && <><button className="btn-secondary text-xs" onClick={() => confirmPayment(p.id)}>Confirm receipt</button><button className="btn-secondary text-xs" onClick={() => openPaymentAction('DISPUTE', p)}>Not received</button></>}{!employeeView && canVerify && ['PROCESSING','EVIDENCE_SUBMITTED'].includes(p.status) && <button className="btn-secondary text-xs" onClick={() => openPaymentAction('VERIFY', p)}>Verify</button>}{!employeeView && hasPermission('PAYMENT_RECONCILE') && p.status === 'EMPLOYEE_CONFIRMED' && <button className="btn-secondary text-xs" onClick={() => openPaymentAction('RECONCILE', p)}>Reconcile</button>}{!employeeView && hasPermission('PAYMENT_VERIFY') && p.status === 'DISPUTED' && <button className="btn-secondary text-xs" onClick={() => openPaymentAction('RESOLVE', p)}>Resolve dispute</button>}{!employeeView && hasPermission('PAYMENT_VERIFY') && ['VERIFIED','EMPLOYEE_CONFIRMED','RECONCILED','DISPUTED'].includes(p.status) && <button className="btn-secondary text-xs text-rose-700" onClick={() => openPaymentAction('REVERSE', p)}>Reverse payment</button>}</div><details className="mt-2"><summary className="cursor-pointer text-xs text-slate-500">Activity history</summary><div className="mt-2 space-y-1">{(p.events || []).map((event) => <p key={event.id} className="text-[11px] text-slate-500">{new Date(event.createdAt).toLocaleString()} · {event.action.replaceAll('_', ' ')} · {event.actor?.email || 'System'}</p>)}</div></details></td></tr>;
+        })}</tbody></table></div></details>)}</div>
+          <p className="text-xs text-slate-500">Employee silence is not treated as confirmation. A payment dispute remains visible for investigation; the original payment history is retained.</p>
+        </div>
+      )}
+
+      {payPeriod && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4"><form onSubmit={initiateBatch} className="w-full max-w-lg space-y-4 rounded-2xl bg-white p-6 shadow-xl"><div><h2 className="text-lg font-semibold">Initiate payment batch</h2><p className="text-sm text-slate-500">Payroll {payPeriod.year}-{String(payPeriod.month).padStart(2, '0')}. This creates individual employee payment records; it does not mark the payroll paid.</p></div><div><label className="label">Payment method</label><select className="input" value={method} onChange={(e) => setMethod(e.target.value)}><option value="BANK_TRANSFER">Bank transfer</option><option value="CASH">Cash</option><option value="CHEQUE">Cheque</option><option value="OTHER">Other</option></select></div><div><label className="label">Batch / transaction reference</label><input className="input" value={batchRef} onChange={(e) => setBatchRef(e.target.value)} placeholder="Bank batch ID or voucher number" /></div><div><label className="label">Notes</label><textarea className="input" rows={2} value={batchNotes} onChange={(e) => setBatchNotes(e.target.value)} /></div><div className="flex justify-end gap-2"><button type="button" className="btn-secondary" onClick={() => setPayPeriod(null)}>Cancel</button><button className="btn-primary" disabled={submitting}>{submitting ? 'Initiating…' : 'Create payment records'}</button></div></form></div>}
+      {actionDialog && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/50 p-4"><form onSubmit={submitPaymentAction} className="w-full max-w-lg space-y-4 rounded-2xl bg-white p-6 shadow-xl"><div><h2 className="text-lg font-semibold">{actionTitle}</h2><p className="text-sm text-slate-500">{actionDialog.payment.payrollRecord?.employee?.firstName} {actionDialog.payment.payrollRecord?.employee?.lastName} · {actionDialog.payment.payrollRecord?.period?.year}-{String(actionDialog.payment.payrollRecord?.period?.month || '').padStart(2,'0')} · {money(actionDialog.payment.amount)}</p></div>{actionDialog.type === 'VERIFY' && <div><label className="label">Verification note</label><textarea className="input" rows={3} value={actionForm.note} onChange={(e) => setActionForm({ ...actionForm, note: e.target.value })} placeholder="Describe the independent evidence check" /></div>}{actionDialog.type === 'DISPUTE' && <div><label className="label">Why have you not received this payment? (minimum 8 characters)</label><textarea className="input" rows={3} required minLength={8} value={actionForm.reason} onChange={(e) => setActionForm({ ...actionForm, reason: e.target.value })} /></div>}{actionDialog.type === 'RECONCILE' && <div><label className="label">Bank statement / reconciliation reference</label><input className="input" required value={actionForm.reference} onChange={(e) => setActionForm({ ...actionForm, reference: e.target.value })} /></div>}{actionDialog.type === 'REVERSE' && <><div><label className="label">Reason for reversal (minimum 10 characters)</label><textarea className="input" rows={3} required minLength={10} value={actionForm.reason} onChange={(e) => setActionForm({ ...actionForm, reason: e.target.value })} /></div>{actionDialog.payment.status === 'RECONCILED' && <div><label className="label">Bank reversal reference</label><input className="input" required value={actionForm.reference} onChange={(e) => setActionForm({ ...actionForm, reference: e.target.value })} /></div>}</>}{actionDialog.type === 'RESOLVE' && <><div><label className="label">Outcome</label><select className="input" value={actionForm.outcome} onChange={(e) => setActionForm({ ...actionForm, outcome: e.target.value })}><option value="PAYMENT_CONFIRMED">Payment confirmed</option><option value="PAYMENT_FAILED">Payment failed</option><option value="REPLACEMENT_REQUIRED">Replacement required</option></select></div><div><label className="label">Investigation notes (minimum 8 characters)</label><textarea className="input" rows={3} required minLength={8} value={actionForm.reason} onChange={(e) => setActionForm({ ...actionForm, reason: e.target.value })} /></div></>}<div className="flex justify-end gap-2"><button type="button" className="btn-secondary" onClick={() => setActionDialog(null)}>Cancel</button><button className="btn-primary">Confirm</button></div></form></div>}
+      {partialRecord && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4"><form onSubmit={initiatePartial} className="w-full max-w-lg space-y-4 rounded-2xl bg-white p-6 shadow-xl"><div><h2 className="text-lg font-semibold">Add employee payment</h2><p className="text-sm text-slate-500">{partialRecord.employee?.firstName} {partialRecord.employee?.lastName} · {partialRecord.period?.year}-{String(partialRecord.period?.month).padStart(2, '0')} · Remaining {money(partialRecord.remaining)}</p></div><div><label className="label">Amount (NPR)</label><input type="number" min="0.01" max={partialRecord.remaining} step="0.01" required className="input" value={partialAmount} onChange={(e) => setPartialAmount(e.target.value)} /></div><div><label className="label">Payment method</label><select className="input" value={partialMethod} onChange={(e) => setPartialMethod(e.target.value)}><option value="BANK_TRANSFER">Bank transfer</option><option value="CASH">Cash</option><option value="CHEQUE">Cheque</option><option value="OTHER">Other</option></select></div><div><label className="label">Transaction / voucher reference</label><input className="input" value={partialRef} onChange={(e) => setPartialRef(e.target.value)} /></div><div><label className="label">Notes</label><textarea className="input" rows={2} value={partialNotes} onChange={(e) => setPartialNotes(e.target.value)} /></div><div className="flex justify-end gap-2"><button type="button" className="btn-secondary" onClick={() => setPartialRecord(null)}>Cancel</button><button className="btn-primary" disabled={submitting}>{submitting ? 'Saving…' : 'Record payment'}</button></div></form></div>}
+
     </div>
   );
 }

@@ -5,7 +5,8 @@ import { useAuth } from '../../contexts/AuthContext';
 import { Download } from 'lucide-react';
 
 export default function ReportsAnalyticsPage() {
-  const { hasRole } = useAuth();
+  const { hasPermission, hasRole } = useAuth();
+  const canExportPayroll = hasRole('ADMIN', 'HR', 'PAYROLL_MANAGER') && (hasPermission('ANALYTICS_VIEW') || hasPermission('REPORT_EXPORT'));
   const [year, setYear] = useState(new Date().getFullYear());
   const [month, setMonth] = useState(new Date().getMonth() + 1);
   const [dashboard, setDashboard] = useState(null);
@@ -47,12 +48,17 @@ export default function ReportsAnalyticsPage() {
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {[
+        {(hasRole('EMPLOYEE') ? [
+          ['Leave balance', dashboard?.employee?.leaveBalance ?? '—'],
+          ['Leave used', dashboard?.employee?.leaveUsed ?? '—'],
+          ['Performance goals', dashboard?.employee?.goals ?? '—'],
+          ['Open concerns', dashboard?.employee?.openReports ?? '—'],
+        ] : [
           ['Employees', dashboard?.totalEmployees ?? dashboard?.employees ?? '—'],
-          ['Active', dashboard?.activeEmployees ?? '—'],
+          ['Active', dashboard?.activeEmployees ?? dashboard?.active ?? '—'],
           ['Pending leave', dashboard?.pendingLeaves ?? dashboard?.leavePending ?? '—'],
           ['Open concerns', dashboard?.openReports ?? dashboard?.reportsOpen ?? '—'],
-        ].map(([label, value]) => (
+        ]).map(([label, value]) => (
           <div key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
             <p className="text-sm text-slate-500">{label}</p>
             <p className="mt-1 text-2xl font-bold text-slate-900">{loading ? '…' : value}</p>
@@ -60,7 +66,7 @@ export default function ReportsAnalyticsPage() {
         ))}
       </div>
 
-      {hasRole('ADMIN', 'HR', 'PAYROLL_MANAGER') && (
+      {canExportPayroll && (
         <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
           <h2 className="font-semibold text-slate-900">Payroll export</h2>
           <p className="mt-1 text-sm text-slate-500">
