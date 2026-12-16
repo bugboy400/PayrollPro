@@ -1,0 +1,123 @@
+-- Additive financial adjustment and employee deduction catalogue.
+-- Existing payroll records and payment history are never rewritten.
+CREATE TABLE "EmployeeDeductionRule" (
+  "id" SERIAL PRIMARY KEY,
+  "code" TEXT NOT NULL UNIQUE,
+  "name" TEXT NOT NULL,
+  "description" TEXT,
+  "calculationType" TEXT NOT NULL DEFAULT 'FIXED',
+  "amount" DECIMAL(14,2) NOT NULL DEFAULT 0,
+  "rate" DECIMAL(8,5),
+  "baseType" TEXT NOT NULL DEFAULT 'BASIC',
+  "frequency" TEXT NOT NULL DEFAULT 'RECURRING',
+  "effectiveFrom" TIMESTAMP(3) NOT NULL,
+  "effectiveTo" TIMESTAMP(3),
+  "isActive" BOOLEAN NOT NULL DEFAULT FALSE,
+  "reviewStatus" TEXT NOT NULL DEFAULT 'DRAFT',
+  "createdById" INTEGER NOT NULL,
+  "lastEditedById" INTEGER,
+  "reviewedById" INTEGER,
+  "submittedAt" TIMESTAMP(3),
+  "reviewedAt" TIMESTAMP(3),
+  "returnNotes" TEXT,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX "EmployeeDeductionRule_isActive_effectiveFrom_effectiveTo_idx" ON "EmployeeDeductionRule"("isActive", "effectiveFrom", "effectiveTo");
+CREATE INDEX "EmployeeDeductionRule_reviewStatus_createdAt_idx" ON "EmployeeDeductionRule"("reviewStatus", "createdAt");
+ALTER TABLE "EmployeeDeductionRule" ADD CONSTRAINT "EmployeeDeductionRule_effective_dates_check" CHECK ("effectiveTo" IS NULL OR "effectiveTo" >= "effectiveFrom");
+
+CREATE TABLE "EmployeeDeductionAssignment" (
+  "id" SERIAL PRIMARY KEY,
+  "employeeId" INTEGER NOT NULL,
+  "ruleId" INTEGER NOT NULL,
+  "amountOverride" DECIMAL(14,2),
+  "rateOverride" DECIMAL(8,5),
+  "effectiveFrom" TIMESTAMP(3) NOT NULL,
+  "effectiveTo" TIMESTAMP(3),
+  "status" TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
+  "reviewStatus" TEXT NOT NULL DEFAULT 'DRAFT',
+  "reason" TEXT NOT NULL,
+  "createdById" INTEGER NOT NULL,
+  "lastEditedById" INTEGER,
+  "reviewedById" INTEGER,
+  "submittedAt" TIMESTAMP(3),
+  "reviewedAt" TIMESTAMP(3),
+  "returnNotes" TEXT,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "EmployeeDeductionAssignment_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT "EmployeeDeductionAssignment_ruleId_fkey" FOREIGN KEY ("ruleId") REFERENCES "EmployeeDeductionRule"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+CREATE INDEX "EmployeeDeductionAssignment_employeeId_status_effectiveFrom_effectiveTo_idx" ON "EmployeeDeductionAssignment"("employeeId", "status", "effectiveFrom", "effectiveTo");
+CREATE INDEX "EmployeeDeductionAssignment_ruleId_reviewStatus_idx" ON "EmployeeDeductionAssignment"("ruleId", "reviewStatus");
+ALTER TABLE "EmployeeDeductionAssignment" ADD CONSTRAINT "EmployeeDeductionAssignment_effective_dates_check" CHECK ("effectiveTo" IS NULL OR "effectiveTo" >= "effectiveFrom");
+ALTER TABLE "EmployeeDeductionAssignment" ADD CONSTRAINT "EmployeeDeductionAssignment_overrides_positive_check" CHECK (("amountOverride" IS NULL OR "amountOverride" > 0) AND ("rateOverride" IS NULL OR ("rateOverride" > 0 AND "rateOverride" <= 100));
+
+CREATE TABLE "PayrollRecordDeduction" (
+  "id" SERIAL PRIMARY KEY,
+  "payrollRecordId" INTEGER NOT NULL,
+  "ruleId" INTEGER,
+  "assignmentId" INTEGER,
+  "name" TEXT NOT NULL,
+  "amount" DECIMAL(14,2) NOT NULL,
+  "calculationSnapshot" JSONB NOT NULL,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "recoveryAdjustmentId" INTEGER,
+  CONSTRAINT "PayrollRecordDeduction_payrollRecordId_fkey" FOREIGN KEY ("payrollRecordId") REFERENCES "PayrollRecord"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT "PayrollRecordDeduction_ruleId_fkey" FOREIGN KEY ("ruleId") REFERENCES "EmployeeDeductionRule"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT "PayrollRecordDeduction_assignmentId_fkey" FOREIGN KEY ("assignmentId") REFERENCES "EmployeeDeductionAssignment"("id") ON DELETE SET NULL ON UPDATE CASCADE
+);
+CREATE INDEX "PayrollRecordDeduction_payrollRecordId_idx" ON "PayrollRecordDeduction"("payrollRecordId");
+CREATE INDEX "PayrollRecordDeduction_ruleId_idx" ON "PayrollRecordDeduction"("ruleId");
+CREATE INDEX "PayrollRecordDeduction_assignmentId_idx" ON "PayrollRecordDeduction"("assignmentId");
+CREATE INDEX "PayrollRecordDeduction_recoveryAdjustmentId_idx" ON "PayrollRecordDeduction"("recoveryAdjustmentId");
+ALTER TABLE "PayrollRecordDeduction" ADD CONSTRAINT "PayrollRecordDeduction_amount_positive_check" CHECK ("amount" > 0);
+CREATE UNIQUE INDEX "PayrollRecordDeduction_payrollRecordId_recoveryAdjustmentId_key" ON "PayrollRecordDeduction"("payrollRecordId", "recoveryAdjustmentId");
+
+CREATE TABLE "PayrollAdjustment" (
+  "id" SERIAL PRIMARY KEY,
+  "payrollRecordId" INTEGER NOT NULL,
+  "type" TEXT NOT NULL,
+  "amount" DECIMAL(14,2) NOT NULL,
+  "impactAmount" DECIMAL(14,2) NOT NULL DEFAULT 0,
+  "recoveredAmount" DECIMAL(14,2) NOT NULL DEFAULT 0,
+  "reason" TEXT NOT NULL,
+  "reference" TEXT,
+  "status" TEXT NOT NULL DEFAULT 'PENDING',
+  "requestedById" INTEGER NOT NULL,
+  "reviewedById" INTEGER,
+  "reviewNotes" TEXT,
+  "reversesAdjustmentId" INTEGER UNIQUE,
+  "approvedAt" TIMESTAMP(3),
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "PayrollAdjustment_payrollRecordId_fkey" FOREIGN KEY ("payrollRecordId") REFERENCES "PayrollRecord"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT "PayrollAdjustment_reversesAdjustmentId_fkey" FOREIGN KEY ("reversesAdjustmentId") REFERENCES "PayrollAdjustment"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+CREATE INDEX "PayrollAdjustment_payrollRecordId_status_createdAt_idx" ON "PayrollAdjustment"("payrollRecordId", "status", "createdAt");
+CREATE INDEX "PayrollAdjustment_requestedById_status_idx" ON "PayrollAdjustment"("requestedById", "status");
+ALTER TABLE "PayrollRecordDeduction" ADD CONSTRAINT "PayrollRecordDeduction_recoveryAdjustmentId_fkey" FOREIGN KEY ("recoveryAdjustmentId") REFERENCES "PayrollAdjustment"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "PayrollAdjustment" ADD CONSTRAINT "PayrollAdjustment_amount_positive_check" CHECK ("amount" > 0);
+ALTER TABLE "PayrollAdjustment" ADD CONSTRAINT "PayrollAdjustment_recoveredAmount_check" CHECK ("recoveredAmount" >= 0 AND "recoveredAmount" <= "amount");
+ALTER TABLE "PayrollAdjustment" ADD CONSTRAINT "PayrollAdjustment_type_check" CHECK ("type" IN ('SUPPLEMENTAL','DEDUCTION','RECOVERY','REVERSAL'));
+ALTER TABLE "EmployeeDeductionRule" ADD CONSTRAINT "EmployeeDeductionRule_calculationType_check" CHECK ("calculationType" IN ('FIXED','PERCENTAGE'));
+ALTER TABLE "EmployeeDeductionRule" ADD CONSTRAINT "EmployeeDeductionRule_amount_rate_check" CHECK (("calculationType" = 'FIXED' AND "amount" > 0 AND "rate" IS NULL) OR ("calculationType" = 'PERCENTAGE' AND "rate" > 0 AND "rate" <= 100));
+ALTER TABLE "EmployeeDeductionRule" ADD CONSTRAINT "EmployeeDeductionRule_frequency_check" CHECK ("frequency" IN ('RECURRING','ONE_TIME'));
+
+
+CREATE TABLE "PayrollAdjustmentEvent" (
+  "id" SERIAL PRIMARY KEY,
+  "adjustmentId" INTEGER NOT NULL,
+  "actorId" INTEGER NOT NULL,
+  "action" TEXT NOT NULL,
+  "fromStatus" TEXT,
+  "toStatus" TEXT,
+  "notes" TEXT,
+  "snapshot" JSONB,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "PayrollAdjustmentEvent_adjustmentId_fkey" FOREIGN KEY ("adjustmentId") REFERENCES "PayrollAdjustment"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+);
+CREATE INDEX "PayrollAdjustmentEvent_adjustmentId_createdAt_idx" ON "PayrollAdjustmentEvent"("adjustmentId", "createdAt");
+
+ALTER TABLE "PayrollRecord" ADD COLUMN IF NOT EXISTS "adjustmentVersion" INTEGER NOT NULL DEFAULT 0;

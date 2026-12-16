@@ -15,14 +15,18 @@ import {
   X,
   User,
   ClipboardList,
-  BarChart3,
+  ShieldCheck,
   TreePine,
   Download,
   ChevronDown,
+  CheckCheck,
+  Clock3,
+  ArrowRight,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import toast from 'react-hot-toast';
 import api from '../api/client';
+import { getNotificationDestination } from '../lib/notificationNavigation';
 
 const primaryNav = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, always: true },
@@ -30,8 +34,9 @@ const primaryNav = [
   { to: '/time-leave', label: 'Time & Leave', icon: Calendar, permissions: ['ATTENDANCE_VIEW', 'ATTENDANCE_EDIT', 'LEAVE_VIEW', 'LEAVE_REQUEST', 'LEAVE_MANAGE', 'LEAVE_APPROVE', 'OVERTIME_VIEW', 'OVERTIME_REQUEST', 'OVERTIME_MANAGE'] },
   { to: '/salary', label: 'Salary', icon: Wallet, permissions: ['SALARY_VIEW', 'SALARY_EDIT'], managementOnly: true },
   { to: '/payroll', label: 'Payroll', icon: FileText, permissions: ['PAYROLL_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK', 'PAYSLIP_VIEW', 'PAYMENT_VIEW'] },
+  { to: '/payroll-controls', label: 'Payroll Adjustments & Deductions', icon: ClipboardList, permissions: ['PAYROLL_CONFIG_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE'] },
+  { to: '/configuration-changes', label: 'Configuration Changes', icon: ShieldCheck, permissions: ['TAX_RULES_MANAGE', 'TAX_RULES_REVIEW', 'STATUTORY_RULES_MANAGE', 'STATUTORY_RULES_REVIEW', 'SCHEME_ASSIGNMENTS_MANAGE', 'SCHEME_ASSIGNMENTS_REVIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE'] },
   { to: '/admin/payroll-setup', label: 'Payroll Setup', icon: Wallet, permissions: ['PAYROLL_CONFIG_VIEW'] },
-  { to: '/performance', label: 'Performance', icon: BarChart3, permissions: ['PERFORMANCE_VIEW', 'PERFORMANCE_MANAGE'] },
   { to: '/holidays', label: 'Company Calendar', icon: TreePine, permissions: ['HOLIDAY_VIEW', 'HOLIDAY_MANAGE'] },
   { to: '/audit', label: 'Audit', icon: Shield, permissions: ['AUDIT_VIEW'] },
   { to: '/reports-analytics', label: 'Reports & Analytics', icon: Download, permissions: ['ANALYTICS_VIEW', 'REPORT_EXPORT'] },
@@ -49,6 +54,7 @@ const adminTabs = [
   { to: '/admin/permissions', label: 'Permissions' },
   { to: '/admin/records', label: 'Admin Records' },
   { to: '/admin/payroll-setup', label: 'Payroll Setup' },
+  { to: '/admin/email', label: 'Email Delivery' },
 ];
 
 export default function AppLayout() {
@@ -57,9 +63,14 @@ export default function AppLayout() {
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [notificationRows, setNotificationRows] = useState([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [markingNotificationsRead, setMarkingNotificationsRead] = useState(false);
   const [company, setCompany] = useState(null);
   const [workCounts, setWorkCounts] = useState({});
   const profileRef = useRef(null);
+  const notificationsRef = useRef(null);
 
   const isAdminSection = location.pathname.startsWith('/admin');
   const logoUrl = company?.logoUrl
@@ -101,19 +112,78 @@ export default function AppLayout() {
   }, []);
 
   useEffect(() => {
-    const onClick = (e) => {
-      if (profileRef.current && !profileRef.current.contains(e.target)) {
+    const onPointerDown = (event) => {
+      if (profileRef.current && !profileRef.current.contains(event.target)) setProfileOpen(false);
+      if (notificationsRef.current && !notificationsRef.current.contains(event.target)) setNotificationsOpen(false);
+    };
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
         setProfileOpen(false);
+        setNotificationsOpen(false);
       }
     };
-    document.addEventListener('mousedown', onClick);
-    return () => document.removeEventListener('mousedown', onClick);
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
+
+  useEffect(() => {
+    setNotificationsOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!notificationsOpen) return undefined;
+    let active = true;
+    setNotificationsLoading(true);
+    api.get('/notifications')
+      .then(({ data }) => {
+        if (active) setNotificationRows((Array.isArray(data) ? data : []).filter((item) => String(item.title || '').trim().toLowerCase() !== 'all notifications marked as read').slice(0, 100));
+      })
+      .catch((error) => { if (active) toast.error(error?.response?.data?.error || 'Could not load notifications'); })
+      .finally(() => { if (active) setNotificationsLoading(false); });
+    return () => { active = false; };
+  }, [notificationsOpen]);
+
+  const markNotificationRead = async (notification) => {
+    if (!notification?.id) return;
+    try {
+      if (!notification.isRead) {
+        await api.patch(`/notifications/${notification.id}/read`);
+        setNotificationRows((rows) => rows.map((row) => row.id === notification.id ? { ...row, isRead: true } : row));
+        window.dispatchEvent(new Event('payrollpro:notifications-changed'));
+      }
+    } catch (error) {
+      toast.error(error?.response?.data?.error || 'Could not update notification');
+      return;
+    }
+    setNotificationsOpen(false);
+    navigate(getNotificationDestination(notification, user?.role));
+  };
+
+  const markAllNotificationsRead = async () => {
+    const unread = notificationUnreadCount;
+    if (!unread || markingNotificationsRead) return;
+    setMarkingNotificationsRead(true);
+    try {
+      await api.patch('/notifications/read-all');
+      setNotificationRows((rows) => rows.map((row) => ({ ...row, isRead: true })));
+      window.dispatchEvent(new Event('payrollpro:notifications-changed'));
+      toast.success('All notifications marked as read');
+    } catch (error) {
+      toast.error(error?.response?.data?.error || 'Could not mark notifications as read');
+    } finally {
+      setMarkingNotificationsRead(false);
+    }
+  };
 
   // Close mobile sidebar on route change
   useEffect(() => {
     setSidebarOpen(false);
     setProfileOpen(false);
+    setNotificationsOpen(false);
   }, [location.pathname]);
 
   const handleLogout = async () => {
@@ -131,6 +201,7 @@ export default function AppLayout() {
     : user?.email?.split('@')[0] || 'User';
 
   const roleLabel = user?.role?.replace('_', ' ') || '';
+  const notificationUnreadCount = Math.max(Number(workCounts.unreadNotifications || 0), notificationRows.filter((row) => !row.isRead).length);
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-50">
@@ -289,13 +360,58 @@ export default function AppLayout() {
 
           <div className="flex-1" />
 
-          <NavLink
-            to="/notifications"
-            className="relative rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
-          >
-            <Bell className="h-5 w-5" />
-            {Number(workCounts.unreadNotifications || 0) > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-[17px] rounded-full bg-rose-500 px-1 text-center text-[10px] font-bold leading-[17px] text-white">{workCounts.unreadNotifications > 99 ? '99+' : workCounts.unreadNotifications}</span>}
-          </NavLink>
+          <div className="relative" ref={notificationsRef}>
+            <button
+              type="button"
+              aria-label="Notifications"
+              aria-haspopup="dialog"
+              aria-expanded={notificationsOpen}
+              onClick={() => setNotificationsOpen((open) => !open)}
+              className={`relative rounded-lg p-2 transition ${notificationsOpen ? 'bg-slate-100 text-slate-800' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}
+            >
+              <Bell className="h-5 w-5" />
+              {Number(workCounts.unreadNotifications || 0) > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-[17px] rounded-full bg-rose-500 px-1 text-center text-[10px] font-bold leading-[17px] text-white">{workCounts.unreadNotifications > 99 ? '99+' : workCounts.unreadNotifications}</span>}
+            </button>
+            {notificationsOpen && (
+              <div role="dialog" aria-label="Recent notifications" className="absolute right-0 top-[calc(100%+10px)] z-[60] w-[min(92vw,400px)] overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl ring-1 ring-black/5">
+                <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">Notifications</h2>
+                    <p className="text-xs text-slate-500">{notificationUnreadCount} unread</p>
+                  </div>
+                  <button type="button" onClick={markAllNotificationsRead} disabled={markingNotificationsRead || notificationUnreadCount === 0} className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-brand-700 hover:bg-brand-50 disabled:cursor-not-allowed disabled:opacity-40">
+                    <CheckCheck className="h-3.5 w-3.5" /> {markingNotificationsRead ? 'Marking…' : 'Mark all read'}
+                  </button>
+                </div>
+                <div className="max-h-[min(65vh,430px)] overflow-y-auto">
+                  {notificationsLoading ? (
+                    <div className="px-4 py-10 text-center text-sm text-slate-500">Loading notifications…</div>
+                  ) : notificationRows.length === 0 ? (
+                    <div className="px-4 py-10 text-center">
+                      <Bell className="mx-auto h-7 w-7 text-slate-300" />
+                      <p className="mt-2 text-sm font-medium text-slate-700">You’re all caught up</p>
+                      <p className="mt-1 text-xs text-slate-500">New updates and alerts will appear here.</p>
+                    </div>
+                  ) : notificationRows.slice(0, 8).map((notification) => (
+                    <button key={notification.id} type="button" onClick={() => markNotificationRead(notification)} className={`flex w-full items-start gap-3 border-b border-slate-100 px-4 py-3 text-left transition hover:bg-slate-50 ${!notification.isRead ? 'bg-brand-50/60' : ''}`}>
+                      <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${!notification.isRead ? 'bg-brand-600' : 'bg-transparent'}`} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold text-slate-800">{notification.title || 'Notification'}</span>
+                        <span className="mt-0.5 block line-clamp-2 text-xs leading-5 text-slate-600">{notification.message}</span>
+                        <span className="mt-1 flex items-center gap-1 text-[11px] text-slate-400"><Clock3 className="h-3 w-3" />{notification.createdAt ? new Date(notification.createdAt).toLocaleString() : 'Recently'}</span>
+                      </span>
+                      <ArrowRight className="mt-1 h-4 w-4 shrink-0 text-slate-300" />
+                    </button>
+                  ))}
+                </div>
+                <div className="border-t border-slate-100 bg-slate-50 px-4 py-3">
+                  <button type="button" onClick={() => { setNotificationsOpen(false); navigate('/notifications'); }} className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-brand-700 transition hover:bg-brand-50">
+                    Show all notifications <ArrowRight className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Profile dropdown */}
           <div className="relative" ref={profileRef}>

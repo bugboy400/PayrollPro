@@ -39,8 +39,9 @@ export function requiredPaymentVerifierRole(initiatorRole) {
 }
 
 export function canVerifyPayment({ initiatedById, initiatorRole, verifierId, verifierRole }) {
-  const requiredRole = requiredPaymentVerifierRole(initiatorRole);
-  return Boolean(requiredRole && Number(initiatedById) !== Number(verifierId) && String(verifierRole) === requiredRole);
+  // Admin or HR may independently verify employer evidence. The initiator can
+  // never verify their own payment, including an Admin emergency payment.
+  return ["ADMIN", "HR"].includes(String(verifierRole)) && Number(initiatedById) !== Number(verifierId);
 }
 
 export function canReconcilePayment(status) {
@@ -48,5 +49,5 @@ export function canReconcilePayment(status) {
 }
 
 export function isPaymentSettledForPayroll(status) {
-  return String(status) === "RECONCILED";
+  return ["EMPLOYEE_CONFIRMED", "RECONCILED"].includes(String(status));
 }

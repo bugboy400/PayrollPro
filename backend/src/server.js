@@ -3,16 +3,24 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import PDFDocument from "pdfkit";
-import { calculatePayroll } from "./services/payroll.js";
+import { calculatePayroll, validateProgressiveTaxBrackets, selectTaxBracketsForEmployee, taxEligibilityGroupsConflict } from "./services/payroll.js";
 import { expandHolidayDates, holidaysForBranch } from "./lib/holiday-calendar.js";
 import { resolvePermissionCodes } from "./lib/permissions.js";
 import { isMakerCheckerConflict } from "./lib/maker-checker.js";
 import { createActionAttemptMiddleware } from "./lib/action-attempt-middleware.js";
 import { getPayrollRecalculationBlock } from "./lib/payroll-recalculation-guard.js";
+import { partitionRegularPayrollEmployees, validatePayrollEmployeeSelection } from "./lib/payroll-eligibility.js";
 import { calculatePaymentBalance, canReversePayment, canReconcilePayment, canVerifyPayment, isPaymentSettledForPayroll, disputeOutcomeStatus, emailRetryPlan } from "./lib/payment-lifecycle.js";
+import { canAuthorizePaymentReversal, canEditPaymentReference, validatePaymentVerificationChecks } from "./lib/payment-controls.js";
 import { buildPayrollRecordWhere, buildReportWhere } from "./lib/data-scope.js";
+import { applyPayrollDeductionLines, adjustmentImpact } from "./lib/deductions.js";
+import { getFiscalYearLabel } from "./lib/fiscal-year.js";
+import { buildStatutoryOverlapWhere } from "./lib/statutory-overlap.js";
+import { resolveStatutoryApplicability } from "./lib/statutory-applicability.js";
+import { validateStatutoryChangeWindow } from "./lib/statutory-review-cycle.js";
+import { buildXlsx } from "./lib/xlsx.js";
 import { normalizeEmail, validateEmail, normalizeNepalPhone, validateNepalPan, parseNonNegativeAmount, parseStrictDate, validateDateRange, validatePercentage, validateEmployeeCode, validateBankAccountNumber, findOversizedText, formatNepalNumber, trimRequestStrings } from "./lib/validation.js";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -27,7 +35,7 @@ import {
   sanitizeAudit,
   changedFields,
 } from "./enterprise.js";
-import { sendSecurityEmail, sendNotificationEmail } from "./mail.js";
+import { sendSecurityEmail, sendNotificationEmail, verifySmtpConnection } from "./mail.js";
 import { fileURLToPath } from "url";
 import prismaPkg from "@prisma/client";
 
@@ -41,7 +49,6 @@ const {
   PayrollStatus,
   ApprovalType,
   ApprovalStatus,
-  PerformanceStatus,
   LeavePayment,
   PasswordTokenType,
   StatutoryScheme,
@@ -88,9 +95,6 @@ app.use(
 
 app.use(cors({ origin: clientUrl }));
 
-// Persist an audit-attempt row before any API mutation handler can run.
-app.use(createActionAttemptMiddleware({ prisma, clientIp, logger: console }));
-
 app.use(express.json({ limit: "2mb" }));
 // Normalize whitespace at the API boundary. Output escaping remains the responsibility of React/PDF renderers.
 app.use((req, res, next) => {
@@ -103,14 +107,42 @@ app.use((req, res, next) => {
 });
 app.use(morgan(process.env.NODE_ENV === "production" ? "combined" : "dev"));
 
-app.use(
-  rateLimit({
-    windowMs: 15 * 60 * 1000,
-    limit: 600,
-    standardHeaders: "draft-7",
-    legacyHeaders: false,
-  }),
-);
+function apiRateLimitIdentity(req) {
+  const authorization = String(req.headers.authorization || "");
+  if (authorization.startsWith("Bearer ")) {
+    try {
+      const payload = jwt.verify(authorization.slice(7), JWT_SECRET);
+      if (Number.isInteger(Number(payload?.id)) && Number(payload.id) > 0) {
+        return `user:${Number(payload.id)}`;
+      }
+    } catch {
+      // Invalid/expired tokens remain subject to the anonymous IP limit.
+    }
+  }
+  return `ip:${ipKeyGenerator(req.ip || "127.0.0.1")}`;
+}
+
+// Authenticated traffic is bucketed by user, not by the shared office/NAT IP.
+// Read-heavy screens receive a larger allowance; mutations remain more restricted.
+// Unauthenticated requests retain an IP-based ceiling to protect public endpoints.
+app.use("/api", rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: (req) => {
+    const authenticated = apiRateLimitIdentity(req).startsWith("user:");
+    if (!authenticated) return 300;
+    return ["GET", "HEAD", "OPTIONS"].includes(req.method) ? 1800 : 300;
+  },
+  keyGenerator: apiRateLimitIdentity,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  skip: (req) => req.method === "OPTIONS",
+  handler: (_req, res) => fail(res, 429, "Request limit reached for this account or network. Please wait briefly and try again."),
+}));
+
+// Rate limiting runs before mutation-attempt persistence so rejected traffic
+// cannot turn a request burst into an avoidable database-write burst.
+// Accepted API mutations are still audited before reaching their route handlers.
+app.use(createActionAttemptMiddleware({ prisma, clientIp, logger: console }));
 
 app.use("/uploads", express.static(uploadDir));
 
@@ -267,8 +299,37 @@ function dateOnly(v) {
   return d;
 }
 
-function daysBetween(a, b) {
-  return Math.floor((dateOnly(b) - dateOnly(a)) / 86400000) + 1;
+function nepalClockParts(value = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kathmandu", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" }).formatToParts(value);
+  const get = (type) => parts.find((part) => part.type === type)?.value;
+  const weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
+  return { date: `${get("year")}-${get("month")}-${get("day")}`, hour: Number(get("hour")), minute: Number(get("minute")), weekday };
+}
+
+async function applicableWorkSchedule(employeeId, workDate) {
+  const employee = await prisma.employee.findUnique({ where: { id: employeeId }, select: { branchId: true } });
+  if (!employee) return null;
+  const schedules = await prisma.workSchedule.findMany({ where: { isActive: true, OR: [{ branchId: employee.branchId }, { branchId: null }], effectiveFrom: { lte: workDate }, AND: [{ OR: [{ effectiveTo: null }, { effectiveTo: { gte: workDate } }] }] }, orderBy: [{ branchId: "desc" }, { effectiveFrom: "desc" }] });
+  const selected = schedules.find((row) => row.branchId === employee.branchId && row.branchId !== null) || schedules.find((row) => row.branchId === null);
+  return { ...(selected || { workingWeekdays: [1, 2, 3, 4, 5], startTime: "09:00", endTime: "17:00", checkInEarlyMinutes: 60, checkInLateMinutes: 120 }), employeeBranchId: employee.branchId };
+}
+
+async function calculateLeaveWorkingDays(employeeId, startDate, endDate) {
+  const employee = await prisma.employee.findUnique({ where: { id: employeeId }, select: { branchId: true } });
+  if (!employee) throw new Error("Employee not found for leave calculation");
+  const [schedules, holidays] = await Promise.all([
+    prisma.workSchedule.findMany({ where: { isActive: true, OR: [{ branchId: employee.branchId }, { branchId: null }], effectiveFrom: { lte: endDate }, AND: [{ OR: [{ effectiveTo: null }, { effectiveTo: { gte: startDate } }] }] }, orderBy: { effectiveFrom: "desc" } }),
+    prisma.holiday.findMany({ where: { isActive: true, holidayDate: { lte: endDate }, OR: [{ branchId: null }, { branchId: employee.branchId }], AND: [{ OR: [{ endDate: null, holidayDate: { gte: startDate } }, { endDate: { gte: startDate } }] }] }, select: { holidayDate: true, endDate: true } }),
+  ]);
+  const isHoliday = (day) => holidays.some((holiday) => day >= dateOnly(holiday.holidayDate) && day <= dateOnly(holiday.endDate || holiday.holidayDate));
+  let count = 0;
+  for (let day = new Date(startDate); day <= endDate; day.setDate(day.getDate() + 1)) {
+    if (isHoliday(day)) continue;
+    const schedule = schedules.find((row) => row.branchId === employee.branchId && row.branchId !== null && dateOnly(row.effectiveFrom) <= day && (!row.effectiveTo || dateOnly(row.effectiveTo) >= day)) || schedules.find((row) => row.branchId === null && dateOnly(row.effectiveFrom) <= day && (!row.effectiveTo || dateOnly(row.effectiveTo) >= day));
+    const weekdays = schedule?.workingWeekdays || [1, 2, 3, 4, 5];
+    if (weekdays.includes(day.getDay())) count++;
+  }
+  return count;
 }
 
 function clientIp(req) {
@@ -327,25 +388,65 @@ let notificationWorkerRunning = false;
 async function deliverPendingNotificationEmails() {
   if (notificationWorkerRunning || !process.env.SMTP_HOST) return;
   notificationWorkerRunning = true;
+  const workerId = crypto.randomUUID();
+  const now = new Date();
+  const staleClaimBefore = new Date(now.getTime() - 30 * 60_000);
   try {
-    const batch = await prisma.notification.findMany({
-      where: { emailDeliveryStatus: { in: ["PENDING", "RETRY"] }, nextEmailAttemptAt: { lte: new Date() }, emailAttempts: { lt: 8 }, user: { isActive: true, preference: { is: { emailNotifications: true } } } },
-      include: { user: { select: { email: true } } }, orderBy: { createdAt: "asc" }, take: 25,
+    // Claim rows with a compare-and-set update. Multiple server processes may
+    // select the same candidate, but only one can change it from PENDING/RETRY
+    // (or an expired SENDING lease) to this worker's claim token.
+    const candidates = await prisma.notification.findMany({
+      where: {
+        emailAttempts: { lt: 8 },
+        user: { isActive: true, preference: { is: { emailNotifications: true } } },
+        OR: [
+          { emailDeliveryStatus: { in: ["PENDING", "RETRY"] }, nextEmailAttemptAt: { lte: now } },
+          { emailDeliveryStatus: "SENDING", emailClaimedAt: { lt: staleClaimBefore } },
+        ],
+      },
+      select: { id: true },
+      orderBy: { createdAt: "asc" },
+      take: 25,
     });
-    for (const item of batch) {
+    if (!candidates.length) return;
+    const ids = candidates.map((row) => row.id);
+    await prisma.notification.updateMany({
+      where: {
+        id: { in: ids },
+        emailAttempts: { lt: 8 },
+        OR: [
+          { emailDeliveryStatus: { in: ["PENDING", "RETRY"] }, nextEmailAttemptAt: { lte: now } },
+          { emailDeliveryStatus: "SENDING", emailClaimedAt: { lt: staleClaimBefore } },
+        ],
+      },
+      data: { emailDeliveryStatus: "SENDING", emailClaimedAt: now, emailClaimedBy: workerId },
+    });
+    const claimed = await prisma.notification.findMany({
+      where: { emailDeliveryStatus: "SENDING", emailClaimedBy: workerId },
+      include: { user: { select: { email: true } } },
+      orderBy: { createdAt: "asc" },
+    });
+    for (const item of claimed) {
       try {
-        await sendNotificationEmail({ to: item.user.email, title: item.title, message: item.message });
-        await prisma.notification.update({ where: { id: item.id }, data: { emailDeliveryStatus: "SENT", emailSentAt: new Date(), emailAttempts: { increment: 1 }, nextEmailAttemptAt: null, lastEmailError: null } });
+        await sendNotificationEmail({ to: item.user.email, title: item.title, message: item.message, notificationId: item.id });
+        await prisma.notification.updateMany({
+          where: { id: item.id, emailDeliveryStatus: "SENDING", emailClaimedBy: workerId },
+          data: { emailDeliveryStatus: "SENT", emailSentAt: new Date(), emailAttempts: { increment: 1 }, nextEmailAttemptAt: null, lastEmailError: null, emailClaimedAt: null, emailClaimedBy: null },
+        });
       } catch (error) {
         const attempts = item.emailAttempts + 1;
         const retry = emailRetryPlan(attempts);
-        await prisma.notification.update({ where: { id: item.id }, data: { emailDeliveryStatus: retry.status, emailAttempts: attempts, nextEmailAttemptAt: retry.nextAttemptAt, lastEmailError: String(error.message || "Email delivery failed").slice(0, 500) } });
+        await prisma.notification.updateMany({
+          where: { id: item.id, emailDeliveryStatus: "SENDING", emailClaimedBy: workerId },
+          data: { emailDeliveryStatus: retry.status, emailAttempts: attempts, nextEmailAttemptAt: retry.nextAttemptAt, lastEmailError: String(error.message || "Email delivery failed").slice(0, 500), emailClaimedAt: null, emailClaimedBy: null },
+        });
       }
     }
   } catch (error) {
     console.error("Notification email worker failed:", error.message);
   } finally { notificationWorkerRunning = false; }
 }
+
 const notificationWorkerTimer = setInterval(deliverPendingNotificationEmails, 30_000);
 notificationWorkerTimer.unref?.();
 void deliverPendingNotificationEmails();
@@ -502,7 +603,7 @@ function validateRate(value, field) {
 
 async function getEffectiveStatutoryRules(year, month, schemes = [StatutoryScheme.SSF, StatutoryScheme.EPF]) {
   const periodStart = new Date(year, month - 1, 1);
-  const periodEnd = new Date(year, month, 1);
+  const periodEnd = new Date(year, month, 0);
 
   const rules = await prisma.statutoryConfig.findMany({
     where: {
@@ -514,14 +615,8 @@ async function getEffectiveStatutoryRules(year, month, schemes = [StatutorySchem
         lte: periodStart,
       },
       OR: [
-        {
-          effectiveTo: null,
-        },
-        {
-          effectiveTo: {
-            gte: periodEnd,
-          },
-        },
+        { effectiveTo: null },
+        { effectiveTo: { gte: periodEnd } },
       ],
     },
     orderBy: [
@@ -565,83 +660,160 @@ async function getEmployeeStatutoryRules(employeeId, year, month, policy = {}) {
   ];
   if (!enabledSchemes.length) return [];
   const periodStart = new Date(year, month - 1, 1);
-  const periodEnd = new Date(year, month, 1);
-
+  const periodLastDay = new Date(year, month, 0);
   const enrollments = await prisma.statutoryEnrollment.findMany({
     where: {
       employeeId,
       scheme: { in: enabledSchemes },
-      effectiveFrom: {
-        lte: periodStart,
-      },
-      OR: [
-        {
-          effectiveTo: null,
-        },
-        {
-          effectiveTo: {
-            gte: periodEnd,
-          },
-        },
-      ],
+      effectiveFrom: { lte: periodStart },
+      OR: [{ effectiveTo: null }, { effectiveTo: { gte: periodLastDay } }],
     },
-    orderBy: {
-      effectiveFrom: "desc",
-    },
+    orderBy: { effectiveFrom: "desc" },
   });
+  const { applicable } = resolveStatutoryApplicability({ employeeId, enabledSchemes, enrollments });
+  if (!applicable.length) return [];
+  const schemesToCalculate = applicable.map((row) => row.scheme);
+  const activeRules = await getEffectiveStatutoryRules(year, month, schemesToCalculate);
+  return applicable.map((enrollment) => {
+    const rule = activeRules.find((item) => item.scheme === enrollment.scheme);
+    if (!rule) throw new Error(`Employee ${employeeId} is applicable for ${enrollment.scheme}, but no active statutory rule exists for the payroll period`);
+    return { ...rule, enrollmentId: enrollment.id };
+  });
+}
 
-  if (!enrollments.length) {
-    throw new Error(`Employee ${employeeId} has no statutory scheme applicability record for the payroll period. Assign SSF, EPF, or explicitly mark the employee not applicable/exempt before processing payroll.`);
-  }
+async function getPayrollPreflight(year, month) {
+  const errors = [];
+  const company = await prisma.companyProfile.findUnique({ where: { id: 1 } });
+  if (!company) return { ready: false, errors: ["Company payroll configuration is missing. Complete Payroll Setup first."], summary: {} };
+  const enabledSchemes = [
+    ...(company.enableSSF === false ? [] : [StatutoryScheme.SSF]),
+    ...(company.enableEPF === false ? [] : [StatutoryScheme.EPF]),
+  ];
+  const workforce = await prisma.employee.findMany({
+    where: { status: "ACTIVE" },
+    select: { id: true, employeeCode: true, firstName: true, lastName: true, salary: true, status: true, user: { select: { id: true, isActive: true } } },
+    orderBy: { employeeCode: "asc" },
+  });
+  // A disabled login is a security/access state, not an employment termination.
+  // It blocks automatic regular payroll inclusion until HR resolves the account.
+  const { eligible: employees, blocked: blockedAccountEmployees } = partitionRegularPayrollEmployees(workforce);
+  if (!employees.length) errors.push("No employees with an eligible login-account status are available for regular payroll. Review inactive accounts or use the controlled final-settlement process where applicable.");
+  const missingSalary = employees.filter((employee) => !employee.salary);
+  for (const employee of missingSalary) errors.push(`${employee.employeeCode}: salary structure is missing.`);
 
-  const selected = new Map();
-
-  for (const enrollment of enrollments) {
-    if (!selected.has(enrollment.scheme)) {
-      selected.set(enrollment.scheme, enrollment);
-    }
-  }
-
-  const applicableCount = [...selected.values()].filter((enrollment) => enrollment.status === StatutoryEnrollmentStatus.APPLICABLE).length;
-  if (applicableCount > 1) throw new Error(`Employee ${employeeId} has multiple applicable statutory schemes. Only one of SSF or EPF may apply for the same period.`);
-
-  for (const enrollment of selected.values()) {
-    if (enrollment.status === StatutoryEnrollmentStatus.PENDING) {
-      throw new Error(
-        `Employee ${employeeId} has a pending ${enrollment.scheme} statutory enrollment`,
-      );
-    }
-  }
-
-  const activeRules = await getEffectiveStatutoryRules(year, month, enabledSchemes);
-
-  const result = [];
-
-  for (const scheme of ["SSF", "EPF"]) {
-    const enrollment = selected.get(scheme);
-
-    if (
-      !enrollment ||
-      enrollment.status !== StatutoryEnrollmentStatus.APPLICABLE
-    ) {
-      continue;
-    }
-
-    const rule = activeRules.find((item) => item.scheme === scheme);
-
-    if (!rule) {
-      throw new Error(
-        `Employee ${employeeId} is applicable for ${scheme}, but no active statutory rule exists for the payroll period`,
-      );
-    }
-
-    result.push({
-      ...rule,
-      enrollmentId: enrollment.id,
+  if (company.enableIncomeTax !== false) {
+    const fiscalStartMonth = Number(company.taxYearStartMonth || 7);
+    const fiscalStartYear = month >= fiscalStartMonth ? year : year - 1;
+    const fiscalYearLabel = getFiscalYearLabel(fiscalStartYear, company.currency || "NPR");
+    const brackets = await prisma.taxBracket.findMany({
+      where: { isActive: true, isVerified: true, fiscalYear: fiscalYearLabel, effectiveFrom: { lte: new Date(year, month - 1, 1) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month, 0) } }] },
     });
+    if (!brackets.length) errors.push(`No active, verified income-tax schedule is effective for ${fiscalYearLabel}.`);
+    else {
+      const groups = new Map();
+      for (const bracket of brackets) {
+        const key = [bracket.taxCategory || "GENERAL", bracket.genderCriteria || "ANY", bracket.maritalStatusCriteria || "ANY", bracket.scheduleVersion || 1].join(":");
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(bracket);
+      }
+      for (const [key, group] of groups) {
+        const validation = validateProgressiveTaxBrackets(group);
+        if (!validation.valid) errors.push(`Income-tax schedule ${key} is incomplete: ${validation.reason}`);
+      }
+    }
   }
 
-  return result;
+  let currentEnrollments = [];
+  if (enabledSchemes.length) {
+    const employeeIds = workforce.map((employee) => employee.id);
+    const periodStart = new Date(year, month - 1, 1);
+    const periodEnd = new Date(year, month, 0);
+    const enrollments = employeeIds.length ? await prisma.statutoryEnrollment.findMany({ where: { employeeId: { in: employeeIds }, scheme: { in: enabledSchemes }, effectiveFrom: { lte: periodStart }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: periodEnd } }] }, orderBy: { effectiveFrom: "desc" } }) : [];
+    currentEnrollments = enrollments;
+    const applicableSchemes = new Set();
+    for (const employee of employees) {
+      try {
+        const applicable = resolveStatutoryApplicability({ employeeId: employee.id, enabledSchemes, enrollments: enrollments.filter((row) => row.employeeId === employee.id) }).applicable;
+        for (const assignment of applicable) applicableSchemes.add(assignment.scheme);
+      } catch (error) {
+        errors.push(`${employee.employeeCode}: ${error.message}`);
+      }
+    }
+    let rulesByScheme = new Set();
+    if (applicableSchemes.size) {
+      try {
+        const rules = await getEffectiveStatutoryRules(year, month, [...applicableSchemes]);
+        rulesByScheme = new Set(rules.map((rule) => rule.scheme));
+      } catch (error) {
+        errors.push(`Statutory rule configuration: ${error.message}`);
+      }
+    }
+    for (const employee of employees) {
+      const applicable = enrollments.filter((row) => row.employeeId === employee.id && row.status === "APPLICABLE" && ["VERIFIED", "APPROVED"].includes(row.reviewStatus));
+      for (const assignment of applicable) if (!rulesByScheme.has(assignment.scheme)) errors.push(`${employee.employeeCode}: verified ${assignment.scheme} applicability exists, but no active ${assignment.scheme} rule is effective for this period.`);
+    }
+  }
+  const [deductionAssignments, employerContributionRules] = await Promise.all([
+    company.enableOtherDeductions === false || !employees.length ? Promise.resolve([]) : prisma.employeeDeductionAssignment.findMany({
+      where: { employeeId: { in: employees.map((employee) => employee.id) }, status: "ACTIVE", reviewStatus: "APPROVED", effectiveFrom: { lte: new Date(year, month, 0, 23, 59, 59, 999) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month - 1, 1) } }] },
+      include: { rule: { select: { code: true, name: true, frequency: true } } },
+    }),
+    company.enableOtherEmployerContributions === false ? Promise.resolve([]) : prisma.otherEmployerContributionRule.findMany({ where: { isActive: true, isVerified: true, effectiveFrom: { lte: new Date(year, month - 1, 1) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month, 0) } }] }, select: { name: true, calculation: true, rate: true, fixedAmount: true } }),
+  ]);
+  const employeeConfigurations = workforce.map((employee) => {
+    const current = currentEnrollments.filter((row) => row.employeeId === employee.id);
+    const activeDeductions = deductionAssignments.filter((row) => row.employeeId === employee.id);
+    const applicable = current.filter((row) => row.status === "APPLICABLE" && ["VERIFIED", "APPROVED"].includes(row.reviewStatus));
+    const accountStatus = !employee.user ? "NO_LOGIN" : employee.user.isActive ? "ACTIVE" : "INACTIVE";
+    const payrollEligible = accountStatus !== "INACTIVE";
+    return {
+      employeeId: employee.id,
+      employeeCode: employee.employeeCode,
+      employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
+      employmentStatus: employee.status,
+      accountStatus,
+      payrollEligible,
+      exclusionReason: payrollEligible ? null : "Login account is inactive. HR must review/reactivate access or handle any final settlement separately.",
+      salaryConfigured: Boolean(employee.salary),
+      tax: company.enableIncomeTax === false ? "Disabled by company policy" : "Company verified schedule applies",
+      statutory: applicable.length ? applicable.map((row) => `${row.scheme}: APPLICABLE · VERIFIED`) : current.map((row) => `${row.scheme}: ${row.status} · ${row.reviewStatus}`),
+      deductions: activeDeductions.map((row) => `${row.rule?.name || row.rule?.code || "Deduction"} (${row.rule?.frequency || "configured"})`),
+    };
+  });
+  return {
+    ready: errors.length === 0,
+    errors,
+    summary: {
+      year, month, activeEmployees: workforce.length,
+      payrollEligibleEmployees: employees.length,
+      blockedInactiveAccounts: blockedAccountEmployees.length,
+      eligibleEmployeeIds: employees.map((employee) => employee.id),
+      employeesWithSalary: employees.length - missingSalary.length,
+      incomeTaxEnabled: company.enableIncomeTax !== false,
+      statutorySchemesEnabled: enabledSchemes,
+      otherDeductionsEnabled: company.enableOtherDeductions !== false,
+      employerContributionsEnabled: company.enableOtherEmployerContributions !== false,
+      employeeConfigurations,
+      employerContributionRules: employerContributionRules.map((row) => row.name),
+      approvedDeductionAssignments: deductionAssignments.length,
+    },
+  };
+}
+
+async function checkStatutoryReviewCycle(employeeId, effectiveFrom) {
+  const [company, currentAssignment] = await Promise.all([
+    prisma.companyProfile.findUnique({ where: { id: 1 }, select: { statutoryReviewCycleMonths: true } }),
+    prisma.statutoryEnrollment.findFirst({
+      where: { employeeId, status: StatutoryEnrollmentStatus.APPLICABLE, reviewStatus: "VERIFIED", effectiveFrom: { lte: effectiveFrom }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveFrom } }] },
+      orderBy: { effectiveFrom: "desc" },
+    }),
+  ]);
+  const cycleMonths = Number(company?.statutoryReviewCycleMonths || 6);
+  const decision = validateStatutoryChangeWindow({ effectiveFrom, currentAssignment, cycleMonths });
+  if (!decision.allowed) {
+    const date = decision.nextReviewDate.toISOString().slice(0, 10);
+    throw new Error(`The normal ${cycleMonths}-month administrative review cycle has not elapsed. A planned scheme change can take effect on or after ${date}. If the current assignment is incorrect, submit a correction request through Configuration Changes for independent review.`);
+  }
 }
 
 async function writeStatutoryAudit({
@@ -697,7 +869,7 @@ const PERMISSIONS = [
   ["EMPLOYEE_EDIT", "Edit employees"],
   ["SALARY_VIEW", "View salary"],
   ["SALARY_EDIT", "Edit salary"],
-  ["PAYROLL_CONFIG_VIEW", "View payroll and compliance configuration"],
+  ["PAYROLL_CONFIG_VIEW", "View payroll configuration, tax and statutory schemes"],
   ["PAYROLL_CONFIG_MANAGE", "Manage payroll service switches"],
   ["TAX_RULES_MANAGE", "Create and edit income tax rules"],
   ["TAX_RULES_REVIEW", "Independently verify income tax rules"],
@@ -708,7 +880,6 @@ const PERMISSIONS = [
   ["EMPLOYER_CONTRIBUTIONS_MANAGE", "Create and edit other employer contributions"],
   ["EMPLOYER_CONTRIBUTIONS_REVIEW", "Independently verify and activate employer contributions"],
   ["TAX_DECLARATIONS_REVIEW", "Review employee tax declarations"],
-  ["COMPLIANCE_SUGGESTIONS_REVIEW", "Review compliance source suggestions"],
   ["CONTRIBUTION_DEPOSITS_MANAGE", "Manage statutory contribution deposits"],
   ["ATTENDANCE_VIEW", "View attendance"],
   ["ATTENDANCE_EDIT", "Edit attendance"],
@@ -729,8 +900,6 @@ const PERMISSIONS = [
   ["PAYMENT_INITIATE", "Initiate employee payments"],
   ["PAYMENT_VERIFY", "Verify payment evidence"],
   ["PAYMENT_RECONCILE", "Reconcile payments"],
-  ["PERFORMANCE_VIEW", "View performance"],
-  ["PERFORMANCE_MANAGE", "Manage performance cycles and reviews"],
   ["HOLIDAY_VIEW", "View holidays"],
   ["HOLIDAY_MANAGE", "Manage holidays"],
   ["ANALYTICS_VIEW", "View reports and analytics"],
@@ -978,6 +1147,7 @@ app.patch("/api/company", auth, anyPermission("COMPANY_SETTINGS_MANAGE", "PAYROL
       "timezone",
       "fiscalYear",
       "taxYearStartMonth",
+      "statutoryReviewCycleMonths",
       "salaryBasis",
       "payFrequency",
       "enableOvertime",
@@ -991,7 +1161,7 @@ app.patch("/api/company", auth, anyPermission("COMPANY_SETTINGS_MANAGE", "PAYROL
     ];
 
     const data = {};
-    const serviceFlags = ["enableIncomeTax", "enableSSF", "enableEPF", "enableOtherDeductions", "enableOtherEmployerContributions"];
+    const serviceFlags = ["salaryBasis", "payFrequency", "enableOvertime", "enableIncomeTax", "enableSSF", "enableEPF", "enableOtherDeductions", "enableOtherEmployerContributions", "statutoryReviewCycleMonths"];
     const canManageCompanyProfile = await hasPermission(req.user.id, req.user.role, "COMPANY_SETTINGS_MANAGE");
     if (!canManageCompanyProfile && Object.keys(req.body).some((key) => !serviceFlags.includes(key))) return fail(res, 403, "Payroll configuration permission only allows payroll service switches; company profile details require company-settings permission");
 
@@ -1007,6 +1177,11 @@ app.patch("/api/company", auth, anyPermission("COMPANY_SETTINGS_MANAGE", "PAYROL
       const month = Number(data.taxYearStartMonth);
       if (!Number.isInteger(month) || month < 1 || month > 12) return fail(res, 400, "Tax year start month must be between 1 and 12");
       data.taxYearStartMonth = month;
+    }
+    if (data.statutoryReviewCycleMonths !== undefined) {
+      const months = Number(data.statutoryReviewCycleMonths);
+      if (!Number.isInteger(months) || months < 1 || months > 24) return fail(res, 400, "Statutory administrative review cycle must be between 1 and 24 months.");
+      data.statutoryReviewCycleMonths = months;
     }
     if (data.salaryBasis !== undefined) {
       data.salaryBasis = String(data.salaryBasis).toUpperCase();
@@ -1353,7 +1528,17 @@ app.put(
    AUTH
 ========================================================= */
 
-app.post("/api/auth/login", async (req, res) => {
+const loginAttemptLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 12,
+  keyGenerator: (req) => `login:${ipKeyGenerator(req.ip || "127.0.0.1")}:${normalizeEmail(req.body?.email || "unknown").slice(0, 254)}`,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  handler: (_req, res) => fail(res, 429, "Too many sign-in attempts for this account from this network. Wait 15 minutes before trying again."),
+});
+
+app.post("/api/auth/login", loginAttemptLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
 
@@ -1743,17 +1928,16 @@ app.get("/api/dashboard", auth, async (req, res) => {
       if (!employeeId) {
         return res.json({
           role,
-          employee: { leaveUsed: 0, leaveBalance: 0, goals: 0, lastPayroll: null },
+          employee: { leaveUsed: 0, leaveBalance: 0, lastPayroll: null },
         });
       }
 
       const canViewOwnReports = await hasPermission(req.user.id, role, "REPORT_VIEW_OWN") || await hasPermission(req.user.id, role, "REPORT_CREATE");
-      const [balance, goals, lastPayroll, openReports] = await Promise.all([
+      const [balance, lastPayroll, openReports] = await Promise.all([
         prisma.leaveBalance.aggregate({
           where: { employeeId, year },
           _sum: { opening: true, accrued: true, used: true, adjustment: true },
         }),
-        prisma.performanceGoal.count({ where: { employeeId } }),
         prisma.payrollRecord.findFirst({
           where: { employeeId },
           orderBy: [{ period: { year: "desc" } }, { period: { month: "desc" } }],
@@ -1775,7 +1959,6 @@ app.get("/api/dashboard", auth, async (req, res) => {
         employee: {
           leaveUsed,
           leaveBalance,
-          goals,
           lastPayroll,
           openReports,
         },
@@ -1790,13 +1973,12 @@ app.get("/api/dashboard", auth, async (req, res) => {
       }
       return false;
     };
-    const [canViewEmployees, canViewLeave, canViewPayroll, canViewAttendance, canViewOvertime, canViewPerformance] = await Promise.all([
+    const [canViewEmployees, canViewLeave, canViewPayroll, canViewAttendance, canViewOvertime] = await Promise.all([
       role === Role.ADMIN || hasAnyDashboardPermission("EMPLOYEE_VIEW"),
       role === Role.ADMIN || hasAnyDashboardPermission("LEAVE_VIEW", "LEAVE_MANAGE", "LEAVE_APPROVE"),
       role === Role.ADMIN || hasAnyDashboardPermission("PAYROLL_VIEW", "PAYROLL_PROCESS", "PAYROLL_APPROVE"),
       role === Role.ADMIN || hasAnyDashboardPermission("ATTENDANCE_VIEW", "ATTENDANCE_EDIT"),
       role === Role.ADMIN || hasAnyDashboardPermission("OVERTIME_VIEW", "OVERTIME_MANAGE"),
-      role === Role.ADMIN || hasAnyDashboardPermission("PERFORMANCE_VIEW", "PERFORMANCE_MANAGE"),
     ]);
 
     const [employees, activeEmployees, pendingLeaves, latestPeriod] = await Promise.all([
@@ -1809,15 +1991,11 @@ app.get("/api/dashboard", auth, async (req, res) => {
       }) : null,
     ]);
 
-    const [pendingPayroll, pendingAttendance, pendingOvertime, pendingApprovals, perf] = await Promise.all([
+    const [pendingPayroll, pendingAttendance, pendingOvertime, pendingApprovals] = await Promise.all([
       canViewPayroll ? prisma.payrollPeriod.count({ where: { status: { notIn: ["PAID", "LOCKED"] } } }) : null,
       canViewAttendance ? prisma.attendanceRequest.count({ where: { status: "PENDING" } }) : null,
       canViewOvertime ? prisma.overtimeRequest.count({ where: { status: "PENDING" } }) : null,
       role === Role.ADMIN ? prisma.approvalRequest.count({ where: { status: "PENDING" } }) : null,
-      canViewPerformance ? prisma.performanceReview.aggregate({
-        _avg: { finalScore: true },
-        where: { finalScore: { not: null } },
-      }) : { _avg: { finalScore: null } },
     ]);
 
     const canViewAllReports = role === Role.ADMIN || await hasPermission(req.user.id, role, "REPORT_VIEW_ALL");
@@ -1860,7 +2038,6 @@ app.get("/api/dashboard", auth, async (req, res) => {
       pendingApprovals,
       openReports,
       period: latestPeriod,
-      performance: num(perf._avg.finalScore),
       accounts: accountMetrics,
       organization: { employees, activeEmployees, ...(accountMetrics || {}) },
       workflow: {
@@ -2235,7 +2412,7 @@ async function generateEmployeeCode(tx, departmentId, firstName, lastName) {
   return candidate;
 }
 
-app.get("/api/employees", auth, anyPermission("EMPLOYEE_VIEW", "EMPLOYEE_CREATE", "EMPLOYEE_EDIT", "PERFORMANCE_MANAGE"), async (req, res) => {
+app.get("/api/employees", auth, anyPermission("EMPLOYEE_VIEW", "EMPLOYEE_CREATE", "EMPLOYEE_EDIT"), async (req, res) => {
   try {
     const q = String(req.query.q || "").trim();
 
@@ -2329,7 +2506,15 @@ app.get("/api/employees/:id", auth, anyPermission("EMPLOYEE_VIEW", "EMPLOYEE_EDI
       return fail(res, 404, "Employee not found");
     }
 
-    res.json(employee);
+    const canViewMembershipIds = req.user.role === Role.ADMIN || await hasPermission(req.user.id, req.user.role, "PAYROLL_CONFIG_VIEW");
+    const statutoryEnrollments = await prisma.statutoryEnrollment.findMany({
+      where: { employeeId: id },
+      orderBy: [{ effectiveFrom: "desc" }, { createdAt: "desc" }],
+    });
+    res.json({
+      ...employee,
+      statutoryEnrollments: statutoryEnrollments.map((row) => ({ ...row, externalId: canViewMembershipIds ? row.externalId : null })),
+    });
   } catch {
     fail(res, 500, "Could not load employee");
   }
@@ -3312,14 +3497,25 @@ app.get("/api/attendance", auth, anyPermission("ATTENDANCE_VIEW", "ATTENDANCE_ED
       where.employeeId = req.user.employeeId;
     }
 
-    res.json(
-      await prisma.attendance.findMany({
-        where,
-        include: attendanceInclude,
-        orderBy: [{ workDate: "desc" }, { employeeId: "asc" }],
-        take: 1000,
-      }),
-    );
+    const rows = await prisma.attendance.findMany({ where, include: attendanceInclude, orderBy: [{ workDate: "desc" }, { employeeId: "asc" }], take: 1000 });
+    if (req.user.role === Role.EMPLOYEE && req.user.employeeId) {
+      const clock = nepalClockParts();
+      const today = dateOnly(`${clock.date}T00:00:00`);
+      const current = rows.find((row) => dateOnly(row.workDate).getTime() === today.getTime());
+      if (current?.checkIn && !current.checkOut && current.checkInStatus === AttendanceApprovalStatus.APPROVED) {
+        const schedule = await applicableWorkSchedule(req.user.employeeId, today);
+        const [eh, em] = String(schedule?.endTime || "17:00").split(":").map(Number);
+        const approvedOvertime = await prisma.overtimeRequest.aggregate({ where: { employeeId: req.user.employeeId, overtimeDate: { gte: today, lt: new Date(today.getTime() + 86400000) }, status: OvertimeStatus.APPROVED }, _sum: { durationHours: true } });
+        const expectedEnd = eh * 60 + em + Math.round(Number(approvedOvertime._sum.durationHours || 0) * 60);
+        if (clock.hour * 60 + clock.minute > expectedEnd) {
+          current.checkOutRequired = true;
+          const title = "Check-out required";
+          const alreadySent = await prisma.notification.findFirst({ where: { userId: req.user.id, title, message: { contains: clock.date }, createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } }, select: { id: true } });
+          if (!alreadySent) await notify(req.user.id, title, `Your attendance for ${clock.date} is still checked in after your scheduled work hours. Please check out or contact HR if you are working approved overtime.`, "ATTENDANCE");
+        }
+      }
+    }
+    res.json(rows);
   } catch (e) {
     console.error(e);
     fail(res, 500, "Could not load attendance");
@@ -3390,7 +3586,19 @@ app.post(
         return fail(res, 400, "Employee account is not linked");
       }
 
-      const workDate = dateOnly(new Date());
+      const clock = nepalClockParts();
+      const workDate = dateOnly(`${clock.date}T00:00:00`);
+      const schedule = await applicableWorkSchedule(req.user.employeeId, workDate);
+      const minuteOfDay = clock.hour * 60 + clock.minute;
+      const [startHour, startMinute] = String(schedule?.startTime || "09:00").split(":").map(Number);
+      const shiftStart = startHour * 60 + startMinute;
+      const checkInStart = Math.max(0, shiftStart - Number(schedule.checkInEarlyMinutes ?? 60));
+      const checkInEnd = Math.min(1439, shiftStart + Number(schedule.checkInLateMinutes ?? 120));
+      const formatMinute = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+      if (!schedule?.workingWeekdays?.includes(clock.weekday)) return fail(res, 400, "Today is not a scheduled working day. Contact HR if you have an approved exception.");
+      const companyHoliday = await prisma.holiday.findFirst({ where: { isActive: true, type: { in: ["PUBLIC", "COMPANY"] }, holidayDate: { lte: workDate }, OR: [{ branchId: null }, { branchId: schedule.employeeBranchId }], AND: [{ OR: [{ endDate: null, holidayDate: { gte: workDate } }, { endDate: { gte: workDate } }] }] }, select: { id: true, name: true } });
+      if (companyHoliday) return fail(res, 400, `Attendance check-in is not available on the ${companyHoliday.name} holiday unless HR records an approved exception.`);
+      if (minuteOfDay < checkInStart || minuteOfDay > checkInEnd) return fail(res, 400, `Check-in is available from ${formatMinute(checkInStart)} until ${formatMinute(checkInEnd)} Nepal time for this schedule.`);
 
       const existing = await prisma.attendance.findUnique({
         where: {
@@ -4133,6 +4341,13 @@ app.post("/api/leaves", auth, permission("LEAVE_REQUEST"), async (req, res) => {
     if (!rangeCheck.valid) return fail(res, 400, rangeCheck.message);
     const startDate = dateOnly(req.body.startDate);
     const endDate = dateOnly(req.body.endDate);
+    {
+      const today = dateOnly(`${nepalClockParts().date}T00:00:00`);
+      const targetMonth = new Date(today.getFullYear(), today.getMonth() + 6, 1);
+      const lastDayOfTargetMonth = new Date(targetMonth.getFullYear(), targetMonth.getMonth() + 1, 0).getDate();
+      const latestAllowed = new Date(targetMonth.getFullYear(), targetMonth.getMonth(), Math.min(today.getDate(), lastDayOfTargetMonth));
+      if (startDate > latestAllowed || endDate > latestAllowed) return fail(res, 400, "Leave can be requested no more than six months in advance.");
+    }
 
     if (endDate < startDate) {
       return fail(res, 400, "End date cannot be before start date");
@@ -4147,7 +4362,8 @@ app.post("/api/leaves", auth, permission("LEAVE_REQUEST"), async (req, res) => {
     if (!leaveType || !leaveType.isActive) {
       return fail(res, 400, "Select an active leave type configured by HR");
     }
-    const days = daysBetween(startDate, endDate);
+    const days = await calculateLeaveWorkingDays(employeeId, startDate, endDate);
+    if (days <= 0) return fail(res, 400, "The selected leave period contains no scheduled working days.");
     const requestedPayment = leaveType.paymentPolicy === "UNPAID_ONLY" ? LeavePayment.UNPAID : leaveType.paymentPolicy === "PAID_ONLY" ? LeavePayment.PAID : leaveType.paymentPolicy === "EMPLOYEE_CHOICE" ? (req.body.payment === "UNPAID" ? LeavePayment.UNPAID : LeavePayment.PAID) : leaveType.payment;
     const overlapping = await prisma.leaveRequest.findFirst({ where: { employeeId, status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] }, startDate: { lte: endDate }, endDate: { gte: startDate } }, select: { id: true } });
     if (overlapping) return fail(res, 409, "You already have a pending or approved leave request overlapping these dates.");
@@ -4155,8 +4371,9 @@ app.post("/api/leaves", auth, permission("LEAVE_REQUEST"), async (req, res) => {
       const balanceYear = startDate.getFullYear();
       const balance = await prisma.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId: leaveType.id, year: balanceYear } } });
       if (!balance) return fail(res, 409, "No approved leave balance is configured for this leave type and year. Contact HR before submitting paid leave.");
-      const pendingOrApproved = await prisma.leaveRequest.aggregate({ where: { employeeId, leaveTypeId: leaveType.id, status: { in: [LeaveStatus.PENDING, LeaveStatus.APPROVED] }, startDate: { gte: new Date(balanceYear, 0, 1), lt: new Date(balanceYear + 1, 0, 1) } }, _sum: { days: true } });
-      const available = Number(balance.opening) + Number(balance.accrued) + Number(balance.adjustment) - Number(balance.used) - Number(pendingOrApproved._sum.days || 0);
+      const pendingOnly = await prisma.leaveRequest.aggregate({ where: { employeeId, leaveTypeId: leaveType.id, status: LeaveStatus.PENDING, startDate: { gte: new Date(balanceYear, 0, 1), lt: new Date(balanceYear + 1, 0, 1) } }, _sum: { days: true } });
+      // Approved paid leave is already represented in LeaveBalance.used. Only pending requests reserve additional balance.
+      const available = Number(balance.opening) + Number(balance.accrued) + Number(balance.adjustment) - Number(balance.used) - Number(pendingOnly._sum.days || 0);
       if (days > available + 0.0001) return fail(res, 400, `Requested leave (${days} days) exceeds the available balance (${Math.max(0, available).toFixed(2)} days). Ask HR about an authorized exception or unpaid leave.`);
     }
 
@@ -4219,9 +4436,15 @@ app.post(
           include: { leaveType: true, employee: true },
         });
 
-        // Deduct balance for paid leave (payment on type is PAID | UNPAID)
+        // Deduct paid leave exactly once at approval. Pending requests reserve balance at submission.
         if (updated.payment !== LeavePayment.UNPAID) {
           const year = updated.startDate.getFullYear();
+          const existingBalance = await tx.leaveBalance.findUnique({ where: { employeeId_leaveTypeId_year: { employeeId: updated.employeeId, leaveTypeId: updated.leaveTypeId, year } } });
+          if (existingBalance) {
+            const pendingOther = await tx.leaveRequest.aggregate({ where: { employeeId: updated.employeeId, leaveTypeId: updated.leaveTypeId, id: { not: id }, status: LeaveStatus.PENDING, startDate: { gte: new Date(year, 0, 1), lt: new Date(year + 1, 0, 1) } }, _sum: { days: true } });
+            const remaining = Number(existingBalance.opening) + Number(existingBalance.accrued) + Number(existingBalance.adjustment) - Number(existingBalance.used) - Number(pendingOther._sum.days || 0);
+            if (Number(updated.days) > remaining + 0.0001) throw new Error("Leave balance is no longer sufficient. Review pending requests and the current balance.");
+          }
           await tx.leaveBalance.upsert({
             where: {
               employeeId_leaveTypeId_year: {
@@ -4454,6 +4677,13 @@ app.post("/api/work-schedules", auth, permission("HOLIDAY_MANAGE"), async (req, 
     const name = String(req.body.name || "").trim();
     const workingWeekdays = [...new Set((Array.isArray(req.body.workingWeekdays) ? req.body.workingWeekdays : []).map(Number))].sort();
     if (!name) return fail(res, 400, "Schedule name is required");
+    const startTime = String(req.body.startTime || "09:00");
+    const endTime = String(req.body.endTime || "17:00");
+    const validTime = (value) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+    if (!validTime(startTime) || !validTime(endTime) || startTime >= endTime) return fail(res, 400, "Enter a valid same-day working window, with end time after start time.");
+    const checkInEarlyMinutes = Number(req.body.checkInEarlyMinutes ?? 60);
+    const checkInLateMinutes = Number(req.body.checkInLateMinutes ?? 120);
+    if (![checkInEarlyMinutes, checkInLateMinutes].every((n) => Number.isInteger(n) && n >= 0 && n <= 360)) return fail(res, 400, "Check-in window allowances must be between 0 and 360 minutes.");
     if (!workingWeekdays.length || workingWeekdays.some((day) => !Number.isInteger(day) || day < 0 || day > 6)) return fail(res, 400, "Select at least one valid working weekday (Sunday=0 through Saturday=6)");
     const branchId = req.body.branchId == null || req.body.branchId === "" ? null : num(req.body.branchId);
     if (branchId !== null && !await prisma.branch.findUnique({ where: { id: branchId }, select: { id: true } })) return fail(res, 404, "Branch not found");
@@ -4462,7 +4692,7 @@ app.post("/api/work-schedules", auth, permission("HOLIDAY_MANAGE"), async (req, 
     if (effectiveTo && effectiveTo <= effectiveFrom) return fail(res, 400, "Effective end date must be after start date");
     const overlap = await prisma.workSchedule.findFirst({ where: { branchId, isActive: true, effectiveFrom: { lt: effectiveTo || new Date("9999-12-31T00:00:00.000Z") }, OR: [{ effectiveTo: null }, { effectiveTo: { gt: effectiveFrom } }] } });
     if (overlap) return fail(res, 409, "An active schedule already overlaps this period for the selected branch scope. End or archive it before adding another.");
-    const row = await prisma.workSchedule.create({ data: { name, branchId, workingWeekdays, effectiveFrom, effectiveTo, createdById: req.user.id }, include: { branch: true } });
+    const row = await prisma.workSchedule.create({ data: { name, branchId, workingWeekdays, startTime, endTime, checkInEarlyMinutes, checkInLateMinutes, effectiveFrom, effectiveTo, createdById: req.user.id }, include: { branch: true } });
     await audit(req, "WORK_SCHEDULE_CREATED", "WORK_SCHEDULE", row.id, { name, branchId, workingWeekdays, effectiveFrom, effectiveTo });
     res.status(201).json(row);
   } catch (error) {
@@ -4491,6 +4721,12 @@ app.patch("/api/work-schedules/:id", auth, permission("HOLIDAY_MANAGE"), async (
       if (!days.length || days.some((day) => !Number.isInteger(day) || day < 0 || day > 6)) return fail(res, 400, "Select at least one valid working weekday");
       data.workingWeekdays = days;
     }
+    if (req.body.startTime !== undefined || req.body.endTime !== undefined) {
+      const startTime = String(req.body.startTime ?? current.startTime ?? "09:00"), endTime = String(req.body.endTime ?? current.endTime ?? "17:00");
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime) || startTime >= endTime) return fail(res, 400, "Enter a valid same-day working window, with end time after start time.");
+      data.startTime = startTime; data.endTime = endTime;
+    }
+    for (const field of ["checkInEarlyMinutes", "checkInLateMinutes"]) if (req.body[field] !== undefined) { const value = Number(req.body[field]); if (!Number.isInteger(value) || value < 0 || value > 360) return fail(res, 400, `${field} must be between 0 and 360 minutes`); data[field] = value; }
     if (req.body.effectiveTo !== undefined) {
       data.effectiveTo = req.body.effectiveTo ? dateOnly(req.body.effectiveTo) : null;
       if (data.effectiveTo && data.effectiveTo <= current.effectiveFrom) return fail(res, 400, "Effective end date must be after start date");
@@ -4812,17 +5048,20 @@ app.get(
       if (req.query.status) {
         where.status = String(req.query.status).toUpperCase();
       }
+      if (req.query.reviewStatus) {
+        where.reviewStatus = String(req.query.reviewStatus).toUpperCase();
+      }
 
+      // This endpoint returns statutory RULE CONFIGURATIONS only.
+      // Employee enrolments are served by /api/statutory/enrollments below.
+      // Mixing these models caused the UI to render enrolment rows as rules,
+      // producing NaN rates/versions and invalid review actions.
       res.json(
         await prisma.statutoryConfig.findMany({
           where,
           orderBy: [
-            {
-              scheme: "asc",
-            },
-            {
-              version: "desc",
-            },
+            { scheme: "asc" },
+            { version: "desc" },
           ],
         }),
       );
@@ -4968,6 +5207,11 @@ app.post(
           sourceUrl: req.body.sourceUrl || null,
           changeReason: req.body.changeReason || null,
           createdById: req.user.id,
+          reviewStatus: "DRAFT",
+          submittedAt: null,
+          returnedAt: null,
+          returnedById: null,
+          returnNotes: null,
         },
       });
 
@@ -4999,7 +5243,8 @@ app.patch("/api/statutory/configs/:id", auth, permission("STATUTORY_RULES_MANAGE
     const id = num(req.params.id);
     const current = await prisma.statutoryConfig.findUnique({ where: { id } });
     if (!current) return fail(res, 404, "Statutory configuration not found");
-    if (current.status !== StatutoryRuleStatus.DRAFT) return fail(res, 409, "Only draft statutory rules can be edited. Create a new version to correct an active or superseded rule.");
+    if (current.status !== StatutoryRuleStatus.DRAFT || !["DRAFT", "RETURNED"].includes(current.reviewStatus)) return fail(res, 409, "Only draft or returned statutory rules can be edited. Create a new version to correct an active or superseded rule.");
+    if (current.createdById && Number(current.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original proposer can edit this draft or returned statutory rule.");
     const data = {};
     if (req.body.employeeRate !== undefined) data.employeeRate = validateRate(req.body.employeeRate, "Employee rate");
     if (req.body.employerRate !== undefined) data.employerRate = validateRate(req.body.employerRate, "Employer rate");
@@ -5015,12 +5260,62 @@ app.patch("/api/statutory/configs/:id", auth, permission("STATUTORY_RULES_MANAGE
     const to = data.effectiveTo === undefined ? current.effectiveTo : data.effectiveTo;
     if (to && to <= from) return fail(res, 400, "Effective end date must be after effective start date");
     for (const field of ["authority", "referenceNumber", "sourceUrl", "changeReason"]) if (req.body[field] !== undefined) data[field] = String(req.body[field] || "").trim() || null;
+    data.createdById = current.createdById || req.user.id;
     data.lastEditedById = req.user.id;
+    data.reviewStatus = "DRAFT";
+    data.returnNotes = null;
+    data.returnedAt = null;
+    data.returnedById = null;
     const updated = await prisma.statutoryConfig.update({ where: { id }, data });
     await audit(req, "STATUTORY_CONFIG_DRAFT_UPDATED", "STATUTORY_CONFIG", id, { fields: Object.keys(data), version: updated.version });
     await writeStatutoryAudit({ action: "CONFIG_DRAFT_UPDATED", scheme: updated.scheme, statutoryConfigId: id, performedById: req.user.id, previousValues: current, newValues: updated, reason: updated.changeReason, req });
     res.json(updated);
   } catch (e) { fail(res, 400, e.message || "Could not update statutory draft"); }
+});
+
+app.delete("/api/statutory/configs/:id", auth, permission("STATUTORY_RULES_MANAGE"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.statutoryConfig.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Statutory configuration not found");
+    if (row.status !== StatutoryRuleStatus.DRAFT || !["DRAFT", "RETURNED"].includes(row.reviewStatus)) return fail(res, 409, "Only an unverified draft or returned statutory rule can be deleted. Verified or active history is protected.");
+    if (row.createdById && Number(row.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original proposer can delete this draft.");
+    await prisma.statutoryConfig.delete({ where: { id } });
+    await audit(req, "STATUTORY_CONFIG_DRAFT_DELETED", "STATUTORY_CONFIG", id, { scheme: row.scheme, version: row.version, reviewStatus: row.reviewStatus });
+    res.json({ ok: true, id });
+  } catch (e) { fail(res, 400, e.message || "Could not delete statutory draft"); }
+});
+
+app.post("/api/statutory/configs/:id/submit", auth, permission("STATUTORY_RULES_MANAGE"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.statutoryConfig.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Statutory configuration not found");
+    if (!["DRAFT", "RETURNED"].includes(row.reviewStatus) || row.status !== StatutoryRuleStatus.DRAFT) return fail(res, 409, "Only draft or returned statutory rules can be submitted");
+    if (row.createdById && Number(row.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original proposer can submit this rule");
+    if (!row.authority || !row.sourceUrl || !row.changeReason) return fail(res, 400, "Add issuing authority, official source URL and change reason before submission");
+    const updated = await prisma.statutoryConfig.update({ where: { id }, data: { createdById: row.createdById || req.user.id, reviewStatus: "PENDING_REVIEW", submittedAt: new Date(), returnNotes: null, returnedAt: null, returnedById: null } });
+    await audit(req, "STATUTORY_CONFIG_SUBMITTED_FOR_REVIEW", "STATUTORY_CONFIG", id, { scheme: row.scheme, version: row.version });
+    const reviewers = await prisma.user.findMany({ where: { isActive: true, role: { in: [Role.ADMIN, Role.PAYROLL_MANAGER] } }, select: { id: true, role: true } });
+    await Promise.all(reviewers.filter((u) => u.id !== req.user.id).map(async (u) => { if (u.role === Role.ADMIN || await hasPermission(u.id, u.role, "STATUTORY_RULES_REVIEW")) await notify(u.id, "Statutory rule awaiting review", `${row.scheme} rule version ${row.version} was submitted for independent review.`, "STATUTORY_RULE_REVIEW"); }));
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not submit statutory rule"); }
+});
+
+app.post("/api/statutory/configs/:id/return", auth, permission("STATUTORY_RULES_REVIEW"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.statutoryConfig.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Statutory configuration not found");
+    if (row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted statutory rules can be returned");
+    if (isMakerCheckerConflict(req.user.id, [row.createdById, row.lastEditedById])) return fail(res, 403, "Maker-checker control: the proposer or last editor cannot review this rule.");
+    const returnNotes = String(req.body.returnNotes || "").trim();
+    if (returnNotes.length < 5) return fail(res, 400, "Provide correction comments of at least five characters");
+    const updated = await prisma.statutoryConfig.update({ where: { id }, data: { reviewStatus: "RETURNED", returnedAt: new Date(), returnedById: req.user.id, returnNotes } });
+    await audit(req, "STATUTORY_CONFIG_RETURNED", "STATUTORY_CONFIG", id, { returnNotes, proposerId: row.createdById });
+    await notify(row.createdById, "Statutory rule returned for correction", `${row.scheme} rule version ${row.version} was returned. Comments: ${returnNotes}`, "STATUTORY_RULE_RETURNED");
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not return statutory rule"); }
 });
 
 app.post(
@@ -5042,8 +5337,8 @@ app.post(
           throw new Error("Statutory configuration not found");
         }
 
-        if (config.status !== StatutoryRuleStatus.DRAFT) {
-          throw new Error("Only draft statutory rules can be activated");
+        if (config.status !== StatutoryRuleStatus.DRAFT || config.reviewStatus !== "PENDING_REVIEW") {
+          throw new Error("Only submitted statutory rules awaiting independent review can be activated");
         }
         if (isMakerCheckerConflict(req.user.id, [config.createdById, config.lastEditedById])) {
           throw new Error("Maker-checker control: the person who created or last edited this rule cannot verify or activate it. A different authorized reviewer must do so.");
@@ -5073,16 +5368,17 @@ app.post(
             config.effectiveFrom < currentEnd &&
             current.effectiveFrom < newEnd
           ) {
-            if (config.effectiveFrom <= current.effectiveFrom) {
+            const sameStart = config.effectiveFrom.getTime() === current.effectiveFrom.getTime();
+            if (config.effectiveFrom < current.effectiveFrom || (sameStart && Number(config.version) <= Number(current.version))) {
               throw new Error(
-                `The new ${config.scheme} rule overlaps an existing active rule`,
+                `The new ${config.scheme} rule overlaps an existing active rule. A same-date correction must use a higher version.`,
               );
             }
           }
         }
 
         const current = conflicting.find(
-          (item) => item.effectiveFrom < config.effectiveFrom,
+          (item) => item.effectiveFrom <= config.effectiveFrom,
         );
 
         if (current) {
@@ -5092,7 +5388,7 @@ app.post(
             },
             data: {
               status: StatutoryRuleStatus.SUPERSEDED,
-              effectiveTo: config.effectiveFrom,
+              ...(current.effectiveFrom < config.effectiveFrom ? { effectiveTo: config.effectiveFrom } : {}),
               supersededAt: new Date(),
               supersededById: config.id,
             },
@@ -5107,6 +5403,7 @@ app.post(
             status: StatutoryRuleStatus.ACTIVE,
             activatedById: req.user.id,
             activatedAt: new Date(),
+            reviewStatus: "VERIFIED",
           },
         });
 
@@ -5120,6 +5417,8 @@ app.post(
         scheme: result.activated.scheme,
         version: result.activated.version,
       });
+
+      await notify(result.activated.createdById, "Statutory rule verified and activated", `${result.activated.scheme} rule version ${result.activated.version} was independently verified and activated.`, "STATUTORY_RULE_VERIFIED");
 
       await writeStatutoryAudit({
         action: "CONFIG_ACTIVATED",
@@ -5159,19 +5458,25 @@ app.get(
         where.status = String(req.query.status).toUpperCase();
       }
 
-      res.json(
-        await prisma.statutoryEnrollment.findMany({
-          where,
-          include: {
-            employee: true,
-          },
-          orderBy: {
-            effectiveFrom: "desc",
-          },
-          take: 1000,
-        }),
-      );
-    } catch {
+      if (req.query.reviewStatus) {
+        where.reviewStatus = String(req.query.reviewStatus).toUpperCase();
+      }
+
+      const canViewMembershipIds = req.user.role === Role.ADMIN ||
+        await hasPermission(req.user.id, req.user.role, "PAYROLL_CONFIG_VIEW");
+      const rows = await prisma.statutoryEnrollment.findMany({
+        where,
+        include: { employee: true },
+        orderBy: [{ effectiveFrom: "desc" }, { createdAt: "desc" }],
+        take: 1000,
+      });
+
+      res.json(rows.map((row) => ({
+        ...row,
+        externalId: canViewMembershipIds ? row.externalId : null,
+      })));
+    } catch (e) {
+      console.error("Could not load statutory enrollments:", e);
       fail(res, 500, "Could not load statutory enrollments");
     }
   },
@@ -5185,16 +5490,15 @@ app.get("/api/statutory/enrollments/:employeeId", auth, async (req, res) => {
       return fail(res, 403, "Own statutory information only");
     }
 
-    res.json(
-      await prisma.statutoryEnrollment.findMany({
-        where: {
-          employeeId,
-        },
-        orderBy: {
-          effectiveFrom: "desc",
-        },
-      }),
-    );
+    const canViewMembershipIds = req.user.role === Role.ADMIN || await hasPermission(req.user.id, req.user.role, "PAYROLL_CONFIG_VIEW");
+    const rows = await prisma.statutoryEnrollment.findMany({
+      where: { employeeId },
+      orderBy: [{ effectiveFrom: "desc" }, { createdAt: "desc" }],
+    });
+    res.json(rows.map((row) => ({
+      ...row,
+      externalId: canViewMembershipIds ? row.externalId : null,
+    })));
   } catch {
     fail(res, 500, "Could not load statutory enrollments");
   }
@@ -5232,31 +5536,12 @@ app.post(
         : null;
 
       if (effectiveTo && effectiveTo <= effectiveFrom) {
-        return fail(
-          res,
-          400,
-          "Effective end date must be after effective start date",
-        );
+        return fail(res, 400, "Effective end date must be after effective start date");
       }
+      await checkStatutoryReviewCycle(employeeId, effectiveFrom);
 
       const overlapping = await prisma.statutoryEnrollment.findFirst({
-        where: {
-          employeeId,
-          scheme,
-          effectiveFrom: {
-            lt: effectiveTo || new Date("9999-12-31T00:00:00.000Z"),
-          },
-          OR: [
-            {
-              effectiveTo: null,
-            },
-            {
-              effectiveTo: {
-                gt: effectiveFrom,
-              },
-            },
-          ],
-        },
+        where: buildStatutoryOverlapWhere({ employeeId, scheme, effectiveFrom, effectiveTo }),
       });
 
       if (overlapping) {
@@ -5266,13 +5551,7 @@ app.post(
       if ([StatutoryEnrollmentStatus.PENDING, StatutoryEnrollmentStatus.APPLICABLE].includes(status)) {
         const otherScheme = scheme === StatutoryScheme.SSF ? StatutoryScheme.EPF : StatutoryScheme.SSF;
         const otherSchemeOverlap = await prisma.statutoryEnrollment.findFirst({
-          where: {
-            employeeId,
-            scheme: otherScheme,
-            status: { in: [StatutoryEnrollmentStatus.PENDING, StatutoryEnrollmentStatus.APPLICABLE] },
-            effectiveFrom: { lt: effectiveTo || new Date("9999-12-31T00:00:00.000Z") },
-            OR: [{ effectiveTo: null }, { effectiveTo: { gt: effectiveFrom } }],
-          },
+          where: buildStatutoryOverlapWhere({ employeeId, scheme: otherScheme, effectiveFrom, effectiveTo }),
         });
         if (otherSchemeOverlap) return fail(res, 409, `This employee already has an overlapping ${otherScheme} assignment. SSF and EPF cannot both be assigned as applicable for the same period.`);
       }
@@ -5286,10 +5565,14 @@ app.post(
           effectiveFrom,
           effectiveTo,
           reason: req.body.reason || null,
+          evidenceReference: String(req.body.evidenceReference || "").trim() || null,
+          evidenceUrl: String(req.body.evidenceUrl || "").trim() || null,
           recordedById: req.user.id,
           recordedAt: new Date(),
           verifiedById: null,
           verifiedAt: null,
+          reviewStatus: "PENDING_REVIEW",
+          submittedAt: new Date(),
         },
         include: {
           employee: true,
@@ -5308,6 +5591,9 @@ app.post(
         },
       );
 
+      const assignmentReviewers = await prisma.user.findMany({ where: { isActive: true, role: { in: [Role.ADMIN, Role.PAYROLL_MANAGER] } }, select: { id: true, role: true } });
+      await Promise.all(assignmentReviewers.filter((reviewer) => reviewer.id !== req.user.id).map(async (reviewer) => { if (reviewer.role === Role.ADMIN || await hasPermission(reviewer.id, reviewer.role, "SCHEME_ASSIGNMENTS_REVIEW")) await notify(reviewer.id, "Employee scheme assignment awaiting review", `${x.employee.employeeCode} was assigned to ${scheme} and needs independent verification.`, "SCHEME_ASSIGNMENT_REVIEW"); }));
+
       await writeStatutoryAudit({
         action: "ENROLLMENT_CREATED",
         scheme,
@@ -5323,6 +5609,66 @@ app.post(
     } catch (e) {
       console.error(e);
       fail(res, 400, e.message || "Could not create statutory enrollment");
+    }
+  },
+);
+
+app.post(
+  "/api/statutory/enrollments/bulk",
+  auth,
+  permission("SCHEME_ASSIGNMENTS_MANAGE"),
+  async (req, res) => {
+    try {
+      const employeeIds = [...new Set((Array.isArray(req.body.employeeIds) ? req.body.employeeIds : []).map(num).filter((id) => Number.isInteger(id) && id > 0))];
+      const scheme = String(req.body.scheme || "").toUpperCase();
+      const effectiveFrom = dateOnly(req.body.effectiveFrom);
+      const effectiveTo = req.body.effectiveTo ? dateOnly(req.body.effectiveTo) : null;
+      const reason = String(req.body.reason || "").trim();
+      const evidenceReference = String(req.body.evidenceReference || "").trim() || null;
+      const evidenceUrl = String(req.body.evidenceUrl || "").trim() || null;
+      if (!employeeIds.length || employeeIds.length > 1000) return fail(res, 400, "Select between 1 and 1000 employees.");
+      if (!validStatutoryScheme(scheme)) return fail(res, 400, "Scheme must be SSF or EPF.");
+      if (effectiveTo && effectiveTo <= effectiveFrom) return fail(res, 400, "Effective end date must be after the start date.");
+      if (reason.length < 5) return fail(res, 400, "Provide a reason or evidence note of at least five characters.");
+
+      const batchId = crypto.randomUUID();
+      const employees = await prisma.employee.findMany({ where: { id: { in: employeeIds }, status: "ACTIVE" }, select: { id: true, employeeCode: true, firstName: true, lastName: true } });
+      const activeIds = new Set(employees.map((employee) => employee.id));
+      const rejected = employeeIds.filter((id) => !activeIds.has(id)).map((employeeId) => ({ employeeId, reason: "Employee was not found or is not active." }));
+      const created = [];
+
+      for (const employee of employees) {
+        try { await checkStatutoryReviewCycle(employee.id, effectiveFrom); }
+        catch (error) { rejected.push({ employeeId: employee.id, employeeCode: employee.employeeCode, reason: error.message }); continue; }
+        const overlapEnd = effectiveTo || new Date("9999-12-31T00:00:00.000Z");
+        const overlap = await prisma.statutoryEnrollment.findFirst({
+          where: buildStatutoryOverlapWhere({ employeeId: employee.id, scheme, effectiveFrom, effectiveTo }),
+          select: { id: true },
+        });
+        if (overlap) { rejected.push({ employeeId: employee.id, employeeCode: employee.employeeCode, reason: `An overlapping ${scheme} assignment already exists.` }); continue; }
+        const otherScheme = scheme === StatutoryScheme.SSF ? StatutoryScheme.EPF : StatutoryScheme.SSF;
+        const otherOverlap = await prisma.statutoryEnrollment.findFirst({
+          where: buildStatutoryOverlapWhere({ employeeId: employee.id, scheme: otherScheme, effectiveFrom, effectiveTo }),
+          select: { id: true },
+        });
+        if (otherOverlap) { rejected.push({ employeeId: employee.id, employeeCode: employee.employeeCode, reason: `An overlapping ${otherScheme} assignment exists; review scheme eligibility before assigning ${scheme}.` }); continue; }
+        try {
+          const row = await prisma.statutoryEnrollment.create({ data: { employeeId: employee.id, scheme, status: StatutoryEnrollmentStatus.PENDING, effectiveFrom, effectiveTo, reason, evidenceReference, evidenceUrl, recordedById: req.user.id, recordedAt: new Date(), reviewStatus: "PENDING_REVIEW", submittedAt: new Date(), batchId }, include: { employee: true } });
+          created.push(row);
+          await audit(req, "STATUTORY_ENROLLMENT_CREATED", "STATUTORY_ENROLLMENT", row.id, { employeeId: employee.id, scheme, status: "PENDING", batchId });
+          await writeStatutoryAudit({ action: "ENROLLMENT_CREATED", scheme, enrollmentId: row.id, employeeId: employee.id, performedById: req.user.id, newValues: row, reason, req });
+        } catch (error) {
+          rejected.push({ employeeId: employee.id, employeeCode: employee.employeeCode, reason: error.message || "Could not create assignment." });
+        }
+      }
+
+      const reviewers = await prisma.user.findMany({ where: { isActive: true, role: { in: [Role.ADMIN, Role.PAYROLL_MANAGER] } }, select: { id: true, role: true } });
+      const message = `${created.length} ${scheme} employee assignment(s) from batch ${batchId.slice(0, 8)} need independent review.`;
+      await Promise.all(reviewers.filter((reviewer) => reviewer.id !== req.user.id).map(async (reviewer) => { if (reviewer.role === Role.ADMIN || await hasPermission(reviewer.id, reviewer.role, "SCHEME_ASSIGNMENTS_REVIEW")) await notify(reviewer.id, "Bulk statutory assignments awaiting review", message, "SCHEME_ASSIGNMENT_REVIEW"); }));
+      res.status(201).json({ batchId, scheme, createdCount: created.length, rejectedCount: rejected.length, created: created.map((row) => ({ id: row.id, employeeId: row.employeeId, employeeCode: row.employee.employeeCode, reviewStatus: row.reviewStatus })), rejected });
+    } catch (error) {
+      console.error(error);
+      fail(res, 400, error.message || "Could not create bulk statutory assignments.");
     }
   },
 );
@@ -5344,7 +5690,7 @@ app.patch(
       if (!before) {
         return fail(res, 404, "Statutory enrollment not found");
       }
-      if (before.status !== StatutoryEnrollmentStatus.PENDING) return fail(res, 409, "Only pending assignments can be edited. Verified assignments require a new version or correction request.");
+      if (before.status !== StatutoryEnrollmentStatus.PENDING || !["PENDING_REVIEW", "RETURNED", "REJECTED"].includes(before.reviewStatus)) return fail(res, 409, "Only pending, returned or rejected assignments can be edited. Verified assignments require a new version or correction request.");
 
       const data = {};
 
@@ -5356,20 +5702,30 @@ app.patch(
         data.externalId = req.body.externalId || null;
       }
 
+      if (req.body.effectiveFrom !== undefined) {
+        const check = parseStrictDate(req.body.effectiveFrom, "Effective from");
+        if (!check.valid) return fail(res, 400, check.message);
+        data.effectiveFrom = dateOnly(req.body.effectiveFrom);
+      }
+
       if (req.body.effectiveTo !== undefined) {
-        data.effectiveTo = req.body.effectiveTo
-          ? dateOnly(req.body.effectiveTo)
-          : null;
+        if (req.body.effectiveTo) {
+          const check = parseStrictDate(req.body.effectiveTo, "Effective to");
+          if (!check.valid) return fail(res, 400, check.message);
+        }
+        data.effectiveTo = req.body.effectiveTo ? dateOnly(req.body.effectiveTo) : null;
       }
 
       if (req.body.reason !== undefined) {
         data.reason = req.body.reason || null;
       }
+      if (req.body.evidenceReference !== undefined) data.evidenceReference = String(req.body.evidenceReference || "").trim() || null;
+      if (req.body.evidenceUrl !== undefined) data.evidenceUrl = String(req.body.evidenceUrl || "").trim() || null;
 
-      const effectiveTo =
-        data.effectiveTo !== undefined ? data.effectiveTo : before.effectiveTo;
+      const effectiveFrom = data.effectiveFrom !== undefined ? data.effectiveFrom : before.effectiveFrom;
+      const effectiveTo = data.effectiveTo !== undefined ? data.effectiveTo : before.effectiveTo;
 
-      if (effectiveTo && effectiveTo <= before.effectiveFrom) {
+      if (effectiveTo && effectiveTo <= effectiveFrom) {
         return fail(
           res,
           400,
@@ -5377,16 +5733,26 @@ app.patch(
         );
       }
 
-      const status = before.status;
-      if (status === StatutoryEnrollmentStatus.APPLICABLE) {
-        const otherScheme = before.scheme === StatutoryScheme.SSF ? StatutoryScheme.EPF : StatutoryScheme.SSF;
-        const effectiveFrom = before.effectiveFrom;
-        const effectiveTo = data.effectiveTo !== undefined ? data.effectiveTo : before.effectiveTo;
-        const overlap = await prisma.statutoryEnrollment.findFirst({ where: { id: { not: id }, employeeId: before.employeeId, scheme: otherScheme, status: { in: [StatutoryEnrollmentStatus.PENDING, StatutoryEnrollmentStatus.APPLICABLE] }, effectiveFrom: { lt: effectiveTo || new Date("9999-12-31T00:00:00.000Z") }, OR: [{ effectiveTo: null }, { effectiveTo: { gt: effectiveFrom } }] } });
-        if (overlap) return fail(res, 409, `This employee already has an overlapping ${otherScheme} assignment. SSF and EPF cannot both be applicable for the same period.`);
-      }
+      const overlapEnd = effectiveTo || new Date("9999-12-31T00:00:00.000Z");
+      const sameSchemeOverlap = await prisma.statutoryEnrollment.findFirst({
+        where: buildStatutoryOverlapWhere({ employeeId: before.employeeId, scheme: before.scheme, effectiveFrom, effectiveTo, excludeId: id }),
+        select: { id: true },
+      });
+      if (sameSchemeOverlap) return fail(res, 409, `This employee already has an overlapping ${before.scheme} assignment for the proposed effective dates.`);
+      const otherScheme = before.scheme === StatutoryScheme.SSF ? StatutoryScheme.EPF : StatutoryScheme.SSF;
+      const otherSchemeOverlap = await prisma.statutoryEnrollment.findFirst({
+        where: buildStatutoryOverlapWhere({ employeeId: before.employeeId, scheme: otherScheme, effectiveFrom, effectiveTo, excludeId: id }),
+        select: { id: true },
+      });
+      if (otherSchemeOverlap) return fail(res, 409, `This employee already has an overlapping ${otherScheme} assignment. Review the employee's legal scheme applicability before resubmitting.`);
 
+      data.recordedById = before.recordedById || req.user.id;
       data.lastEditedById = req.user.id;
+      data.reviewStatus = "PENDING_REVIEW";
+      data.returnNotes = null;
+      data.returnedAt = null;
+      data.returnedById = null;
+      data.submittedAt = new Date();
       const x = await prisma.statutoryEnrollment.update({
         where: {
           id,
@@ -5424,6 +5790,255 @@ app.patch(
 );
 
 /* =========================================================
+   POST-FINALIZATION PAYROLL ADJUSTMENT LEDGER
+========================================================= */
+app.get("/api/payroll-adjustments", auth, anyPermission("PAYROLL_VIEW", "PAYROLL_PROCESS", "PAYROLL_APPROVE"), async (req, res) => {
+  try {
+    const where = req.user.role === Role.EMPLOYEE ? { payrollRecord: { employeeId: req.user.employeeId || -1 } } : {};
+    const rows = await prisma.payrollAdjustment.findMany({ where, include: { payrollRecord: { include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } }, period: true } }, events: { orderBy: { createdAt: "asc" } }, recoveryLines: { include: { payrollRecord: { include: { period: true } } } } }, orderBy: { createdAt: "desc" }, take: 1000 });
+    res.json(rows.map((row) => ({ ...row, recoveredAmount: row.recoveryLines.reduce((sum, line) => sum + Number(line.amount), 0), outstandingRecovery: Math.max(0, Number(row.amount) - row.recoveryLines.reduce((sum, line) => sum + Number(line.amount), 0)) })));
+  } catch (e) { fail(res, 500, e.message || "Could not load payroll adjustments"); }
+});
+app.get("/api/payroll-records/:id/adjustments", auth, anyPermission("PAYROLL_VIEW", "PAYROLL_PROCESS", "PAYROLL_APPROVE"), async (req, res) => {
+  try {
+    const record = await prisma.payrollRecord.findUnique({ where: { id: num(req.params.id) }, include: { employee: { select: { id: true } } } });
+    if (!record) return fail(res, 404, "Payroll record not found");
+    if (req.user.role === Role.EMPLOYEE && record.employeeId !== req.user.employeeId) return fail(res, 404, "Payroll record not found");
+    const rows = await prisma.payrollAdjustment.findMany({ where: { payrollRecordId: record.id }, include: { events: { orderBy: { createdAt: "asc" } }, recoveryLines: { include: { payrollRecord: { include: { period: true } } } } }, orderBy: { createdAt: "desc" } });
+    const approvedImpact = rows.filter((row) => row.status === "APPROVED").reduce((sum, row) => sum + Number(row.impactAmount || 0), 0);
+    const items = rows.map((row) => ({ ...row, recoveredAmount: row.recoveryLines.reduce((sum, line) => sum + Number(line.amount), 0), outstandingRecovery: Math.max(0, Number(row.amount) - row.recoveryLines.reduce((sum, line) => sum + Number(line.amount), 0)) }));
+    res.json({ items, originalNet: Number(record.net), adjustedNet: Math.max(0, Number(record.net) + approvedImpact), approvedImpact });
+  } catch (e) { fail(res, 500, e.message || "Could not load adjustment ledger"); }
+});
+
+app.post("/api/payroll-records/:id/adjustments", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try {
+    const record = await prisma.payrollRecord.findUnique({ where: { id: num(req.params.id) }, include: { period: true } });
+    if (!record || ![PayrollStatus.ADMIN_APPROVED, PayrollStatus.PAID, PayrollStatus.LOCKED].includes(record.period.status)) return fail(res, 409, "Adjustments are available only after Admin approval; the original payroll record remains unchanged");
+    const type = String(req.body.type || "").toUpperCase();
+    if (!["SUPPLEMENTAL", "DEDUCTION", "RECOVERY", "REVERSAL"].includes(type)) return fail(res, 400, "Choose SUPPLEMENTAL, DEDUCTION, RECOVERY or REVERSAL");
+    const amount = Number(req.body.amount);
+    const reason = String(req.body.reason || "").trim();
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 999999999999 || reason.length < 8) return fail(res, 400, "Enter a positive amount and a reason of at least 8 characters");
+    let original = null;
+    if (type === "REVERSAL") {
+      original = await prisma.payrollAdjustment.findUnique({ where: { id: num(req.body.reversesAdjustmentId) } });
+      if (!original || original.payrollRecordId !== record.id || original.status !== "APPROVED" || original.type === "REVERSAL" || (original.type === "RECOVERY" && Number(original.recoveredAmount || 0) > 0)) return fail(res, 400, "Select an approved adjustment that has not already been reversed or recovered");
+      const priorReversal = await prisma.payrollAdjustment.findUnique({ where: { reversesAdjustmentId: original.id } });
+      if (priorReversal) return fail(res, 409, "This adjustment already has a reversal request");
+      if (Math.abs(Number(original.amount) - amount) > 0.001) return fail(res, 400, "A reversal must match the original adjustment amount exactly");
+    } else if (req.body.reversesAdjustmentId) return fail(res, 400, "Only REVERSAL entries may reference another adjustment");
+    const created = await prisma.$transaction(async (tx) => {
+      if (type === "RECOVERY") {
+        const payments = await tx.paymentRecord.findMany({ where: { payrollRecordId: record.id, status: PaymentStatus.RECONCILED }, select: { amount: true } });
+        const paidAmount = payments.reduce((sum, payment) => sum + Number(payment.amount), 0);
+        const reservedRecoveries = await tx.payrollAdjustment.findMany({ where: { payrollRecordId: record.id, type: "RECOVERY", status: { in: ["PENDING", "RETURNED", "APPROVED"] } }, select: { amount: true } });
+        const reservedAmount = reservedRecoveries.reduce((sum, recovery) => sum + Number(recovery.amount), 0);
+        if (paidAmount <= 0 || reservedAmount + amount > paidAmount + 0.005) throw new Error("Recovery requests cannot exceed the reconciled amount paid, including other pending or approved recoveries");
+      }
+      const row = await tx.payrollAdjustment.create({ data: { payrollRecordId: record.id, type, amount, reason, reference: String(req.body.reference || "").trim() || null, requestedById: req.user.id, reversesAdjustmentId: original?.id || null, events: { create: { actorId: req.user.id, action: "CREATED", toStatus: "PENDING", notes: reason, snapshot: { type, amount, reference: req.body.reference || null } } } } });
+      return row;
+    }, { isolationLevel: "Serializable" });
+    await audit(req, "PAYROLL_ADJUSTMENT_SUBMITTED", "PAYROLL_ADJUSTMENT", created.id, { payrollRecordId: record.id, type, amount });
+    res.status(201).json(created);
+  } catch (e) { fail(res, 400, e.message || "Could not create payroll adjustment"); }
+});
+
+app.post("/api/payroll-adjustments/:id/review", auth, permission("PAYROLL_APPROVE"), async (req, res) => {
+  try {
+    const id = num(req.params.id), decision = String(req.body.decision || "").toUpperCase(), notes = String(req.body.notes || "").trim();
+    if (!["APPROVE", "RETURN", "REJECT"].includes(decision)) return fail(res, 400, "Choose APPROVE, RETURN or REJECT");
+    if (decision !== "APPROVE" && notes.length < 8) return fail(res, 400, "Provide at least 8 characters explaining the return or rejection");
+    const row = await prisma.payrollAdjustment.findUnique({ where: { id }, include: { payrollRecord: { include: { period: true, adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } }, payments: { select: { amount: true, status: true } } } } } });
+    if (!row || row.status !== "PENDING") return fail(res, 409, "Only pending adjustment requests can be reviewed");
+    if (row.requestedById === req.user.id) return fail(res, 403, "The person who requested an adjustment cannot review it");
+    if (![PayrollStatus.ADMIN_APPROVED, PayrollStatus.PAID, PayrollStatus.LOCKED].includes(row.payrollRecord.period.status)) return fail(res, 409, "The payroll period is no longer eligible for adjustment review");
+    let impactAmount = 0;
+    if (decision === "APPROVE") {
+      if (row.type === "REVERSAL") {
+        const original = await prisma.payrollAdjustment.findUnique({ where: { id: row.reversesAdjustmentId } });
+        if (!original || original.status !== "APPROVED" || (original.type === "RECOVERY" && Number(original.recoveredAmount || 0) > 0)) return fail(res, 409, "The original adjustment is no longer eligible for reversal");
+        const alreadyReversed = await prisma.payrollAdjustment.findFirst({ where: { reversesAdjustmentId: original.id, status: "APPROVED" } });
+        if (alreadyReversed) return fail(res, 409, "The original adjustment has already been reversed");
+        impactAmount = -Number(original.impactAmount);
+      } else impactAmount = adjustmentImpact(row);
+      if (row.type === "RECOVERY") {
+        const reconciledAmount = row.payrollRecord.payments.filter((payment) => payment.status === PaymentStatus.RECONCILED).reduce((sum, payment) => sum + Number(payment.amount), 0);
+        const otherRecoveries = await prisma.payrollAdjustment.findMany({ where: { payrollRecordId: row.payrollRecordId, type: "RECOVERY", status: "APPROVED", id: { not: row.id } }, select: { amount: true } });
+        const alreadyReserved = otherRecoveries.reduce((sum, recovery) => sum + Number(recovery.amount), 0);
+        if (Number(row.amount) + alreadyReserved > reconciledAmount + 0.005) return fail(res, 409, "The recovery amount now exceeds the reconciled amount paid after other approved recoveries. Correct the request and resubmit it.");
+      }
+      if (impactAmount < 0) {
+        const currentAdjustedNet = Math.max(0, Number(row.payrollRecord.net) + row.payrollRecord.adjustments.reduce((sum, item) => sum + Number(item.impactAmount || 0), 0));
+        const alreadyPaid = row.payrollRecord.payments.filter((payment) => ![PaymentStatus.FAILED, PaymentStatus.REVERSED].includes(payment.status)).reduce((sum, payment) => sum + Number(payment.amount), 0);
+        if (currentAdjustedNet + impactAmount < alreadyPaid - 0.005) return fail(res, 409, "This reduction would make the payable balance lower than payments already initiated. Use a RECOVERY request to collect an overpayment through a later payroll instead.");
+      }
+    }
+    const nextStatus = decision === "APPROVE" ? "APPROVED" : decision === "RETURN" ? "RETURNED" : "REJECTED";
+    const updated = await prisma.$transaction(async (tx) => {
+      if (decision === "APPROVE") {
+        const currentRecord = await tx.payrollRecord.findUnique({ where: { id: row.payrollRecordId }, include: { adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } }, payments: { select: { amount: true, status: true } } } });
+        if (!currentRecord) throw new Error("The source payroll record no longer exists");
+        if (row.type === "RECOVERY") {
+          const paidAmount = currentRecord.payments.filter((payment) => payment.status === PaymentStatus.RECONCILED).reduce((sum, payment) => sum + Number(payment.amount), 0);
+          const otherRecoveries = await tx.payrollAdjustment.findMany({ where: { payrollRecordId: row.payrollRecordId, type: "RECOVERY", status: "APPROVED", id: { not: row.id } }, select: { amount: true } });
+          const otherReserved = otherRecoveries.reduce((sum, recovery) => sum + Number(recovery.amount), 0);
+          if (Number(row.amount) + otherReserved > paidAmount + 0.005) throw new Error("Recovery request exceeds the reconciled amount paid after other approved recoveries");
+        }
+        if (impactAmount < 0) {
+          const currentAdjustedNet = Math.max(0, Number(currentRecord.net) + currentRecord.adjustments.reduce((sum, item) => sum + Number(item.impactAmount || 0), 0));
+          const alreadyPaid = currentRecord.payments.filter((payment) => ![PaymentStatus.FAILED, PaymentStatus.REVERSED].includes(payment.status)).reduce((sum, payment) => sum + Number(payment.amount), 0);
+          if (currentAdjustedNet + impactAmount < alreadyPaid - 0.005) throw new Error("This reduction would make the payable balance lower than payments already initiated. Use a RECOVERY request instead.");
+        }
+      }
+      const changed = await tx.payrollAdjustment.update({ where: { id }, data: { status: nextStatus, impactAmount, reviewedById: req.user.id, reviewNotes: notes || null, approvedAt: decision === "APPROVE" ? new Date() : null, events: { create: { actorId: req.user.id, action: decision, fromStatus: "PENDING", toStatus: nextStatus, notes: notes || null, snapshot: { impactAmount } } } } });
+      if (decision === "APPROVE" && row.type === "REVERSAL" && row.reversesAdjustmentId) {
+        const original = await tx.payrollAdjustment.findUnique({ where: { id: row.reversesAdjustmentId } });
+        if (!original || original.status !== "APPROVED" || (original.type === "RECOVERY" && Number(original.recoveredAmount || 0) > 0)) throw new Error("The original adjustment has already been recovered or is no longer eligible for reversal");
+        if (original.type === "RECOVERY") await tx.payrollAdjustment.update({ where: { id: original.id }, data: { status: "REVERSED", events: { create: { actorId: req.user.id, action: "RECOVERY_CANCELLED_BY_REVERSAL", fromStatus: "APPROVED", toStatus: "REVERSED", notes: `Reversed by adjustment #${id}` } } } });
+      }
+      await tx.payrollRecord.update({ where: { id: row.payrollRecordId }, data: { adjustmentVersion: { increment: 1 } } });
+      return changed;
+    }, { isolationLevel: "Serializable" });
+    await audit(req, `PAYROLL_ADJUSTMENT_${decision}`, "PAYROLL_ADJUSTMENT", id, { payrollRecordId: row.payrollRecordId, impactAmount, notes });
+    const requester = await prisma.user.findUnique({ where: { id: row.requestedById }, select: { id: true } });
+    if (requester) await notify(requester.id, `Payroll adjustment ${nextStatus.toLowerCase()}`, `Your payroll adjustment #${id} was ${nextStatus.toLowerCase()}.${notes ? ` Reviewer note: ${notes}` : ""}`, "PAYROLL");
+    await refreshPayrollPaymentStatus(row.payrollRecord.periodId);
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not review payroll adjustment"); }
+});
+
+app.post("/api/payroll-adjustments/:id/resubmit", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try {
+    const id = num(req.params.id), row = await prisma.payrollAdjustment.findUnique({ where: { id } });
+    if (!row || row.status !== "RETURNED" || row.requestedById !== req.user.id) return fail(res, 409, "Only the original requester can resubmit a returned adjustment");
+    const reason = String(req.body.reason || row.reason).trim(), amount = Number(req.body.amount ?? row.amount);
+    if (reason.length < 8 || !Number.isFinite(amount) || amount <= 0) return fail(res, 400, "Provide a valid positive amount and reason");
+    if (row.type === "REVERSAL" && Math.abs(amount - Number(row.amount)) > 0.001) return fail(res, 400, "A reversal amount cannot be changed");
+    const updated = await prisma.$transaction(async (tx) => {
+      if (row.type === "RECOVERY") {
+        const payments = await tx.paymentRecord.findMany({ where: { payrollRecordId: row.payrollRecordId, status: PaymentStatus.RECONCILED }, select: { amount: true } });
+        const paidAmount = payments.reduce((sum, payment) => sum + Number(payment.amount), 0);
+        const otherRecoveries = await tx.payrollAdjustment.findMany({ where: { payrollRecordId: row.payrollRecordId, type: "RECOVERY", status: { in: ["PENDING", "RETURNED", "APPROVED"] }, id: { not: row.id } }, select: { amount: true } });
+        const reservedAmount = otherRecoveries.reduce((sum, recovery) => sum + Number(recovery.amount), 0);
+        if (reservedAmount + amount > paidAmount + 0.005) throw new Error("Recovery requests cannot exceed the reconciled amount paid, including other pending or approved recoveries");
+      }
+      return tx.payrollAdjustment.update({ where: { id }, data: { amount, reason, status: "PENDING", reviewedById: null, reviewNotes: null, approvedAt: null, impactAmount: 0, events: { create: { actorId: req.user.id, action: "RESUBMITTED", fromStatus: "RETURNED", toStatus: "PENDING", notes: reason, snapshot: { amount } } } } });
+    }, { isolationLevel: "Serializable" });
+    await audit(req, "PAYROLL_ADJUSTMENT_RESUBMITTED", "PAYROLL_ADJUSTMENT", id, { amount });
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not resubmit adjustment"); }
+});
+
+/* =========================================================
+   EMPLOYEE DEDUCTION CATALOGUE AND ASSIGNMENTS
+========================================================= */
+app.get("/api/deductions/rules", auth, anyPermission("PAYROLL_CONFIG_VIEW", "PAYROLL_PROCESS", "PAYROLL_APPROVE"), async (_req, res) => {
+  try { res.json(await prisma.employeeDeductionRule.findMany({ include: { assignments: { include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } } } }, payrollLines: false }, orderBy: [{ createdAt: "desc" }] })); }
+  catch (e) { fail(res, 500, e.message || "Could not load deduction rules"); }
+});
+app.post("/api/deductions/rules", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try {
+    const code = String(req.body.code || "").trim().toUpperCase(), name = String(req.body.name || "").trim();
+    const calculationType = String(req.body.calculationType || "FIXED").toUpperCase(), baseType = String(req.body.baseType || "BASIC").toUpperCase(), frequency = String(req.body.frequency || "RECURRING").toUpperCase();
+    const amount = Number(req.body.amount || 0), rate = req.body.rate == null || req.body.rate === "" ? null : Number(req.body.rate);
+    const from = new Date(req.body.effectiveFrom || new Date()); const to = req.body.effectiveTo ? new Date(req.body.effectiveTo) : null;
+    if (!/^[A-Z0-9_-]{2,30}$/.test(code) || name.length < 2 || !["FIXED", "PERCENTAGE"].includes(calculationType) || !["BASIC", "GROSS"].includes(baseType) || !["RECURRING", "ONE_TIME"].includes(frequency) || (calculationType === "FIXED" && (!Number.isFinite(amount) || amount <= 0)) || (calculationType === "PERCENTAGE" && (!Number.isFinite(rate) || rate <= 0 || rate > 100)) || Number.isNaN(from.getTime()) || (to && (Number.isNaN(to.getTime()) || to < from))) return fail(res, 400, "Enter valid deduction rule details and effective dates");
+    const row = await prisma.employeeDeductionRule.create({ data: { code, name, description: String(req.body.description || "").trim() || null, calculationType, amount: calculationType === "FIXED" ? amount : 0, rate: calculationType === "PERCENTAGE" ? rate : null, baseType, frequency, effectiveFrom: from, effectiveTo: to, createdById: req.user.id, lastEditedById: req.user.id } });
+    await audit(req, "EMPLOYEE_DEDUCTION_RULE_CREATED", "EMPLOYEE_DEDUCTION_RULE", row.id, { code, calculationType });
+    res.status(201).json(row);
+  } catch (e) { fail(res, 400, e.message || "Could not create deduction rule"); }
+});
+app.patch("/api/deductions/rules/:id", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try {
+    const id = num(req.params.id), old = await prisma.employeeDeductionRule.findUnique({ where: { id } });
+    if (!old || !["DRAFT", "RETURNED"].includes(old.reviewStatus) || old.isActive) return fail(res, 409, "Only draft or returned, inactive deduction rules can be edited");
+    if (old.createdById !== req.user.id && old.lastEditedById !== req.user.id && req.user.role !== Role.ADMIN) return fail(res, 403, "Only the original maker may edit this rule");
+    const data = { lastEditedById: req.user.id, reviewStatus: "DRAFT", submittedAt: null, reviewedById: null, reviewedAt: null, returnNotes: null };
+    for (const key of ["name", "description", "calculationType", "baseType", "frequency"]) if (req.body[key] !== undefined) data[key] = req.body[key];
+    if (req.body.amount !== undefined) data.amount = Number(req.body.amount);
+    if (req.body.rate !== undefined) data.rate = req.body.rate == null ? null : Number(req.body.rate);
+    if (req.body.effectiveFrom !== undefined) data.effectiveFrom = new Date(req.body.effectiveFrom);
+    if (req.body.effectiveTo !== undefined) data.effectiveTo = req.body.effectiveTo ? new Date(req.body.effectiveTo) : null;
+    if (!["FIXED", "PERCENTAGE"].includes(data.calculationType || old.calculationType) || !["BASIC", "GROSS"].includes(data.baseType || old.baseType) || !["RECURRING", "ONE_TIME"].includes(data.frequency || old.frequency)) return fail(res, 400, "Invalid calculation type, base or frequency");
+    const finalType = data.calculationType || old.calculationType, finalAmount = data.amount ?? Number(old.amount), finalRate = data.rate === undefined ? (old.rate == null ? null : Number(old.rate)) : data.rate;
+    if ((finalType === "FIXED" && (!Number.isFinite(finalAmount) || finalAmount <= 0 || finalRate != null)) || (finalType === "PERCENTAGE" && (!Number.isFinite(finalRate) || finalRate <= 0 || finalRate > 100))) return fail(res, 400, "Enter a valid fixed amount or percentage rate");
+    const finalFrom = data.effectiveFrom || old.effectiveFrom, finalTo = data.effectiveTo === undefined ? old.effectiveTo : data.effectiveTo;
+    if (finalTo && finalTo < finalFrom) return fail(res, 400, "Effective end date cannot be before start date");
+    const row = await prisma.employeeDeductionRule.update({ where: { id }, data });
+    await audit(req, "EMPLOYEE_DEDUCTION_RULE_EDITED", "EMPLOYEE_DEDUCTION_RULE", id, { changedFields: Object.keys(data) });
+    res.json(row);
+  } catch (e) { fail(res, 400, e.message || "Could not edit deduction rule"); }
+});
+app.post("/api/deductions/rules/:id/submit", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try { const id = num(req.params.id), row = await prisma.employeeDeductionRule.findUnique({ where: { id } }); if (!row || !["DRAFT", "RETURNED"].includes(row.reviewStatus) || (row.createdById !== req.user.id && row.lastEditedById !== req.user.id)) return fail(res, 409, "Only the maker can submit a draft or returned rule"); const updated = await prisma.employeeDeductionRule.update({ where: { id }, data: { reviewStatus: "PENDING_REVIEW", submittedAt: new Date(), isActive: false, returnNotes: null } }); await audit(req, "EMPLOYEE_DEDUCTION_RULE_SUBMITTED", "EMPLOYEE_DEDUCTION_RULE", id, {}); res.json(updated); }
+  catch (e) { fail(res, 400, e.message || "Could not submit deduction rule"); }
+});
+app.post("/api/deductions/rules/:id/review", auth, permission("PAYROLL_APPROVE"), async (req, res) => {
+  try { const id = num(req.params.id), decision = String(req.body.decision || "").toUpperCase(), notes = String(req.body.notes || "").trim(), row = await prisma.employeeDeductionRule.findUnique({ where: { id } }); if (!row || row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted deduction rules can be reviewed"); if (row.createdById === req.user.id || row.lastEditedById === req.user.id) return fail(res, 403, "The maker or last editor cannot review their own deduction rule"); if (!["APPROVE", "RETURN", "REJECT"].includes(decision) || (decision !== "APPROVE" && notes.length < 8)) return fail(res, 400, "Choose a decision and provide meaningful notes for return or rejection"); const status = decision === "APPROVE" ? "APPROVED" : decision === "RETURN" ? "RETURNED" : "REJECTED"; const updated = await prisma.employeeDeductionRule.update({ where: { id }, data: { reviewStatus: status, isActive: decision === "APPROVE", reviewedById: req.user.id, reviewedAt: new Date(), returnNotes: decision === "RETURN" ? notes : null } }); await audit(req, `EMPLOYEE_DEDUCTION_RULE_${decision}`, "EMPLOYEE_DEDUCTION_RULE", id, { notes }); await notify(row.createdById, `Deduction rule ${status.toLowerCase()}`, `${row.code} · ${row.name} was ${status.toLowerCase()}.${notes ? ` Reviewer note: ${notes}` : ""}`, "PAYROLL"); res.json(updated); }
+  catch (e) { fail(res, 400, e.message || "Could not review deduction rule"); }
+});
+app.get("/api/deductions/assignments", auth, anyPermission("PAYROLL_CONFIG_VIEW", "PAYROLL_PROCESS", "PAYROLL_APPROVE"), async (req, res) => {
+  try { const where = req.user.role === Role.EMPLOYEE ? { employeeId: req.user.employeeId || -1 } : {}; res.json(await prisma.employeeDeductionAssignment.findMany({ where, include: { rule: true, employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } } }, orderBy: { createdAt: "desc" } })); }
+  catch (e) { fail(res, 500, e.message || "Could not load employee deductions"); }
+});
+app.post("/api/deductions/assignments", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try { const employeeId = num(req.body.employeeId), ruleId = num(req.body.ruleId), reason = String(req.body.reason || "").trim(), effectiveFrom = new Date(req.body.effectiveFrom || new Date()), effectiveTo = req.body.effectiveTo ? new Date(req.body.effectiveTo) : null; const authorizationBasis = String(req.body.authorizationBasis || "").toUpperCase(), authorizationReference = String(req.body.authorizationReference || "").trim(), authorizedAt = new Date(req.body.authorizedAt || ""), supportingDocumentRef = String(req.body.supportingDocumentRef || "").trim() || null, recoveryBalance = req.body.recoveryBalance == null || req.body.recoveryBalance === "" ? null : Number(req.body.recoveryBalance); const [employee, rule] = await Promise.all([prisma.employee.findUnique({ where: { id: employeeId }, select: { id: true } }), prisma.employeeDeductionRule.findUnique({ where: { id: ruleId } })]); if (!employee || !rule || rule.reviewStatus !== "APPROVED" || !rule.isActive || reason.length < 8 || Number.isNaN(effectiveFrom.getTime()) || (effectiveTo && (Number.isNaN(effectiveTo.getTime()) || effectiveTo < effectiveFrom))) return fail(res, 400, "Choose an active approved rule, employee, effective dates and reason");
+    if (!["EMPLOYEE_CONSENT", "LEGAL_ORDER", "OTHER_LAWFUL_BASIS"].includes(authorizationBasis) || authorizationReference.length < 5 || Number.isNaN(authorizedAt.getTime())) return fail(res, 400, "Provide a valid employee consent, legal order or other lawful basis, with its reference and authorization date. Loan and salary-advance recovery are not supported in this module.");
+    if (recoveryBalance !== null) return fail(res, 400, "Recovery-balance tracking is not available until a dedicated recovery-management workflow is implemented.");
+    if (recoveryBalance !== null && (!Number.isFinite(recoveryBalance) || recoveryBalance <= 0 || rule.frequency !== "RECURRING")) return fail(res, 400, "A recovery balance must be positive and use a recurring deduction rule.");
+    const amountOverride = req.body.amountOverride == null || req.body.amountOverride === "" ? null : Number(req.body.amountOverride);
+    const rateOverride = req.body.rateOverride == null || req.body.rateOverride === "" ? null : Number(req.body.rateOverride);
+    if ((amountOverride !== null && (!Number.isFinite(amountOverride) || amountOverride <= 0 || rule.calculationType !== "FIXED")) || (rateOverride !== null && (!Number.isFinite(rateOverride) || rateOverride <= 0 || rateOverride > 100 || rule.calculationType !== "PERCENTAGE"))) return fail(res, 400, "Provide a valid override matching the rule calculation type");
+    const row = await prisma.employeeDeductionAssignment.create({ data: { employeeId, ruleId, amountOverride, rateOverride, effectiveFrom, effectiveTo, reason, authorizationBasis, authorizationReference, authorizedAt, supportingDocumentRef, recoveryBalance, createdById: req.user.id, lastEditedById: req.user.id } }); await audit(req, "EMPLOYEE_DEDUCTION_ASSIGNMENT_CREATED", "EMPLOYEE_DEDUCTION_ASSIGNMENT", row.id, { employeeId, ruleId }); res.status(201).json(row); }
+  catch (e) { fail(res, 400, e.message || "Could not create employee deduction assignment"); }
+});
+app.patch("/api/deductions/assignments/:id", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try {
+    const id = num(req.params.id), old = await prisma.employeeDeductionAssignment.findUnique({ where: { id }, include: { rule: true } });
+    if (!old || !["DRAFT", "RETURNED"].includes(old.reviewStatus)) return fail(res, 409, "Only draft or returned assignments can be edited");
+    if (old.createdById !== req.user.id && old.lastEditedById !== req.user.id && req.user.role !== Role.ADMIN) return fail(res, 403, "Only the original maker may edit this assignment");
+    const data = { lastEditedById: req.user.id, reviewStatus: "DRAFT", status: "PENDING_REVIEW", submittedAt: null, reviewedById: null, reviewedAt: null, returnNotes: null };
+    if (req.body.reason !== undefined) data.reason = String(req.body.reason).trim();
+    if (req.body.authorizationBasis !== undefined) data.authorizationBasis = String(req.body.authorizationBasis).toUpperCase();
+    if (req.body.authorizationReference !== undefined) data.authorizationReference = String(req.body.authorizationReference).trim();
+    if (req.body.authorizedAt !== undefined) data.authorizedAt = new Date(req.body.authorizedAt);
+    if (req.body.supportingDocumentRef !== undefined) data.supportingDocumentRef = String(req.body.supportingDocumentRef || "").trim() || null;
+    if (req.body.recoveryBalance !== undefined) return fail(res, 400, "Recovery-balance tracking is not available until a dedicated recovery-management workflow is implemented.");
+    if (req.body.amountOverride !== undefined) data.amountOverride = req.body.amountOverride === null || req.body.amountOverride === "" ? null : Number(req.body.amountOverride);
+    if (req.body.rateOverride !== undefined) data.rateOverride = req.body.rateOverride === null || req.body.rateOverride === "" ? null : Number(req.body.rateOverride);
+    if (req.body.effectiveFrom !== undefined) data.effectiveFrom = new Date(req.body.effectiveFrom);
+    if (req.body.effectiveTo !== undefined) data.effectiveTo = req.body.effectiveTo ? new Date(req.body.effectiveTo) : null;
+    if (data.amountOverride !== undefined && data.amountOverride !== null && (!Number.isFinite(data.amountOverride) || data.amountOverride <= 0)) return fail(res, 400, "Amount override must be positive");
+    if (data.rateOverride !== undefined && data.rateOverride !== null && (!Number.isFinite(data.rateOverride) || data.rateOverride <= 0 || data.rateOverride > 100)) return fail(res, 400, "Rate override must be between 0 and 100");
+    const finalAmountOverride = data.amountOverride === undefined ? old.amountOverride : data.amountOverride;
+    const finalRateOverride = data.rateOverride === undefined ? old.rateOverride : data.rateOverride;
+    if ((finalAmountOverride != null && old.rule.calculationType !== "FIXED") || (finalRateOverride != null && old.rule.calculationType !== "PERCENTAGE")) return fail(res, 400, "Override must match the assigned rule calculation type");
+    const finalFrom = data.effectiveFrom || old.effectiveFrom, finalTo = data.effectiveTo === undefined ? old.effectiveTo : data.effectiveTo;
+    if (Number.isNaN(new Date(finalFrom).getTime()) || (finalTo && (Number.isNaN(new Date(finalTo).getTime()) || finalTo < finalFrom))) return fail(res, 400, "Enter a valid effective date range");
+    if (data.reason !== undefined && data.reason.length < 8) return fail(res, 400, "Provide a reason of at least 8 characters");
+    const finalBasis = data.authorizationBasis || old.authorizationBasis, finalReference = data.authorizationReference ?? old.authorizationReference, finalAuthorizedAt = data.authorizedAt || old.authorizedAt, finalBalance = data.recoveryBalance === undefined ? old.recoveryBalance : data.recoveryBalance;
+    if (!["EMPLOYEE_CONSENT", "LEGAL_ORDER", "OTHER_LAWFUL_BASIS"].includes(finalBasis) || !finalReference || finalReference.length < 5 || !finalAuthorizedAt || Number.isNaN(new Date(finalAuthorizedAt).getTime())) return fail(res, 400, "Provide a valid employee consent, legal order or other lawful basis, with its reference and authorization date. Loan and salary-advance recovery are not supported in this module.");
+    if (finalBalance != null) return fail(res, 400, "Recovery-balance tracking is not available until a dedicated recovery-management workflow is implemented.");
+    const updated = await prisma.employeeDeductionAssignment.update({ where: { id }, data });
+    await audit(req, "EMPLOYEE_DEDUCTION_ASSIGNMENT_EDITED", "EMPLOYEE_DEDUCTION_ASSIGNMENT", id, { changedFields: Object.keys(data) });
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not edit employee deduction assignment"); }
+});
+app.post("/api/deductions/assignments/:id/submit", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try { const id = num(req.params.id), row = await prisma.employeeDeductionAssignment.findUnique({ where: { id } }); if (!row || !["DRAFT", "RETURNED"].includes(row.reviewStatus) || (row.createdById !== req.user.id && row.lastEditedById !== req.user.id)) return fail(res, 409, "Only the maker can submit a draft or returned assignment"); const updated = await prisma.employeeDeductionAssignment.update({ where: { id }, data: { reviewStatus: "PENDING_REVIEW", status: "PENDING_REVIEW", submittedAt: new Date(), returnNotes: null } }); await audit(req, "EMPLOYEE_DEDUCTION_ASSIGNMENT_SUBMITTED", "EMPLOYEE_DEDUCTION_ASSIGNMENT", id, {}); res.json(updated); }
+  catch (e) { fail(res, 400, e.message || "Could not submit assignment"); }
+});
+app.post("/api/deductions/assignments/:id/resubmit", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try { const id = num(req.params.id), row = await prisma.employeeDeductionAssignment.findUnique({ where: { id } }); if (!row || row.reviewStatus !== "RETURNED" || (row.createdById !== req.user.id && row.lastEditedById !== req.user.id)) return fail(res, 409, "Only the original maker can resubmit a returned assignment"); const updated = await prisma.employeeDeductionAssignment.update({ where: { id }, data: { reviewStatus: "PENDING_REVIEW", status: "PENDING_REVIEW", submittedAt: new Date(), reviewedById: null, reviewedAt: null, returnNotes: null } }); await audit(req, "EMPLOYEE_DEDUCTION_ASSIGNMENT_RESUBMITTED", "EMPLOYEE_DEDUCTION_ASSIGNMENT", id, {}); res.json(updated); }
+  catch (e) { fail(res, 400, e.message || "Could not resubmit assignment"); }
+});
+app.post("/api/deductions/assignments/:id/review", auth, permission("PAYROLL_APPROVE"), async (req, res) => {
+  try { const id = num(req.params.id), decision = String(req.body.decision || "").toUpperCase(), notes = String(req.body.notes || "").trim(), row = await prisma.employeeDeductionAssignment.findUnique({ where: { id }, include: { rule: true } }); if (!row || row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted assignments can be reviewed"); if (row.createdById === req.user.id || row.lastEditedById === req.user.id) return fail(res, 403, "The maker or last editor cannot review their own assignment"); if (decision === "APPROVE" && (!row.rule?.isActive || row.rule?.reviewStatus !== "APPROVED")) return fail(res, 409, "The deduction rule must still be active and approved"); if (!["APPROVE", "RETURN", "REJECT"].includes(decision) || (decision !== "APPROVE" && notes.length < 8)) return fail(res, 400, "Choose a decision and provide meaningful notes for return or rejection"); const status = decision === "APPROVE" ? "APPROVED" : decision === "RETURN" ? "RETURNED" : "REJECTED"; const updated = await prisma.employeeDeductionAssignment.update({ where: { id }, data: { reviewStatus: status, status: decision === "APPROVE" ? "ACTIVE" : status, reviewedById: req.user.id, reviewedAt: new Date(), returnNotes: decision === "RETURN" ? notes : null } }); await audit(req, `EMPLOYEE_DEDUCTION_ASSIGNMENT_${decision}`, "EMPLOYEE_DEDUCTION_ASSIGNMENT", id, { notes }); await notify(row.createdById, `Employee deduction assignment ${status.toLowerCase()}`, `Assignment #${id} was ${status.toLowerCase()}.${notes ? ` Reviewer note: ${notes}` : ""}`, "PAYROLL"); res.json(updated); }
+  catch (e) { fail(res, 400, e.message || "Could not review assignment"); }
+});
+
+/* =========================================================
    PAYROLL
 ========================================================= */
 
@@ -5441,6 +6056,8 @@ app.get("/api/payroll", auth, anyPermission("PAYROLL_VIEW", "PAYROLL_PROCESS", "
           payslip: true,
           period: true,
           payments: { select: { amount: true, status: true } },
+          adjustments: { where: { status: "APPROVED" }, select: { amount: true, impactAmount: true, type: true, status: true } },
+          deductionLines: true,
         },
         orderBy: { employeeId: "asc" },
         take: 1000,
@@ -5462,19 +6079,106 @@ app.get("/api/payroll", auth, anyPermission("PAYROLL_VIEW", "PAYROLL_PROCESS", "
   }
 });
 
-app.post(
-  "/api/payroll/process",
-  auth,
-  permission("PAYROLL_PROCESS"),
-  async (req, res) => {
+// Emergency authority is explicit, scoped to one action and payroll period,
+// and approved by HR. It is unavailable while an active Payroll Manager exists.
+async function activePayrollManagerExists() {
+  return (await prisma.user.count({ where: { role: Role.PAYROLL_MANAGER, isActive: true } })) > 0;
+}
+
+async function consumePayrollException(req, action, year, month) {
+  if (req.user.role === Role.PAYROLL_MANAGER) return { ok: true, exceptionId: null };
+  if (req.user.role !== Role.ADMIN) return { ok: false, message: "Only the Payroll Manager may perform this action unless HR has approved a specific Admin exception." };
+  if (await activePayrollManagerExists()) return { ok: false, message: "An active Payroll Manager account exists. Admin emergency authority is available only when no active Payroll Manager account exists." };
+  const candidates = await prisma.payrollExceptionAuthorization.findMany({ where: { action, year, month, status: "APPROVED", requestedById: req.user.id }, orderBy: { approvedAt: "asc" }, take: 10 });
+  for (const candidate of candidates) {
+    const consumed = await prisma.payrollExceptionAuthorization.updateMany({ where: { id: candidate.id, status: "APPROVED", consumedAt: null }, data: { status: "CONSUMED", consumedAt: new Date() } });
+    if (consumed.count === 1) {
+      await audit(req, "PAYROLL_EXCEPTION_AUTHORIZATION_CONSUMED", "PAYROLL_EXCEPTION", candidate.id, { action, year, month, approvedById: candidate.approvedById });
+      return { ok: true, exceptionId: candidate.id, approvedById: candidate.approvedById };
+    }
+  }
+  return { ok: false, message: "No unused HR-approved emergency authorization exists for this action and payroll period. Request HR approval first." };
+}
+
+app.get("/api/payroll/exception-authorizations", auth, allow(Role.ADMIN, Role.HR), async (req, res) => {
+  const rows = await prisma.payrollExceptionAuthorization.findMany({ where: req.user.role === Role.HR ? { status: "PENDING" } : { requestedById: req.user.id }, include: { requestedBy: { select: { email: true, role: true } }, approvedBy: { select: { email: true, role: true } } }, orderBy: { requestedAt: "desc" }, take: 100 });
+  res.json(rows);
+});
+
+app.post("/api/payroll/exception-authorizations", auth, allow(Role.ADMIN), async (req, res) => {
+  try {
+    if (await activePayrollManagerExists()) return fail(res, 409, "An active Payroll Manager account exists; Admin emergency authorization is not available.");
+    const action = String(req.body.action || "").toUpperCase();
+    const year = num(req.body.year), month = num(req.body.month);
+    const reason = String(req.body.reason || "").trim();
+    if (!["PROCESS_PAYROLL", "INITIATE_PAYMENT"].includes(action)) return fail(res, 400, "Choose a supported emergency action.");
+    if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) return fail(res, 400, "A valid payroll year and month are required.");
+    if (reason.length < 15) return fail(res, 400, "Explain why the Payroll Manager is unavailable (at least 15 characters).");
+    const existingRequest = await prisma.payrollExceptionAuthorization.findFirst({ where: { action, year, month, requestedById: req.user.id, status: { in: ["PENDING", "APPROVED"] } }, select: { id: true, status: true } });
+    if (existingRequest) return fail(res, 409, `An emergency authorization for this action and period is already ${existingRequest.status.toLowerCase()}.`);
+    const row = await prisma.payrollExceptionAuthorization.create({ data: { action, year, month, reason, requestedById: req.user.id } });
+    const hrs = await prisma.user.findMany({ where: { role: Role.HR, isActive: true }, select: { id: true } });
+    await Promise.all(hrs.map((u) => notify(u.id, "Emergency payroll authorization requested", `Admin requests ${action.replaceAll("_", " ")} for ${year}-${String(month).padStart(2, "0")}. HR review is required.`, "PAYROLL")));
+    await audit(req, "PAYROLL_EXCEPTION_AUTHORIZATION_REQUESTED", "PAYROLL_EXCEPTION", row.id, { action, year, month, reason });
+    res.status(201).json(row);
+  } catch (e) { console.error(e); fail(res, 400, "Could not request emergency authorization."); }
+});
+
+app.post("/api/payroll/exception-authorizations/:id/approve", auth, allow(Role.HR), async (req, res) => {
+  try {
+    if (await activePayrollManagerExists()) return fail(res, 409, "An active Payroll Manager account now exists; this emergency request cannot be approved.");
+    const row = await prisma.payrollExceptionAuthorization.findUnique({ where: { id: num(req.params.id) } });
+    if (!row || row.status !== "PENDING") return fail(res, 409, "This authorization is no longer pending.");
+    const approved = await prisma.payrollExceptionAuthorization.updateMany({ where: { id: row.id, status: "PENDING" }, data: { status: "APPROVED", approvedById: req.user.id, approvedAt: new Date() } });
+    if (!approved.count) return fail(res, 409, "Another reviewer has already handled this request.");
+    await audit(req, "PAYROLL_EXCEPTION_AUTHORIZATION_APPROVED", "PAYROLL_EXCEPTION", row.id, { action: row.action, year: row.year, month: row.month, requestedById: row.requestedById });
+    await notify(row.requestedById, "Emergency payroll authorization approved", `HR approved your one-time ${row.action.replaceAll("_", " ")} authorization for ${row.year}-${String(row.month).padStart(2, "0")}.`, "PAYROLL").catch(() => {});
+    res.json(await prisma.payrollExceptionAuthorization.findUnique({ where: { id: row.id }, include: { requestedBy: { select: { email: true } }, approvedBy: { select: { email: true } } } }));
+  } catch (e) { console.error(e); fail(res, 400, "Could not approve emergency authorization."); }
+});
+
+app.post("/api/payroll/exception-authorizations/:id/reject", auth, allow(Role.HR), async (req, res) => {
+  const reason = String(req.body.reason || "").trim();
+  if (reason.length < 8) return fail(res, 400, "A rejection reason of at least 8 characters is required.");
+  const row = await prisma.payrollExceptionAuthorization.findUnique({ where: { id: num(req.params.id) } });
+  if (!row || row.status !== "PENDING") return fail(res, 409, "This authorization is no longer pending.");
+  const changed = await prisma.payrollExceptionAuthorization.updateMany({ where: { id: row.id, status: "PENDING" }, data: { status: "REJECTED", approvedById: req.user.id, approvedAt: new Date(), reason: `${row.reason}\nHR rejection: ${reason}` } });
+  if (!changed.count) return fail(res, 409, "Another reviewer has already handled this request.");
+  await audit(req, "PAYROLL_EXCEPTION_AUTHORIZATION_REJECTED", "PAYROLL_EXCEPTION", row.id, { reason });
+  await notify(row.requestedById, "Emergency payroll authorization rejected", `HR rejected your ${row.action.replaceAll("_", " ")} request for ${row.year}-${String(row.month).padStart(2, "0")}. Reason: ${reason}`, "PAYROLL").catch(() => {});
+  res.json({ success: true });
+});
+
+app.get("/api/payroll/preflight", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only Payroll Manager or HR-authorized Admin can process payroll.");
+  if (req.user.role === Role.ADMIN && await activePayrollManagerExists()) return fail(res, 403, "Payroll processing is reserved for the active Payroll Manager.");
+  try {
+    const year = num(req.query.year), month = num(req.query.month);
+    if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) return fail(res, 400, "Enter a valid calendar year and month.");
+    res.json(await getPayrollPreflight(year, month));
+  } catch (error) {
+    console.error("Payroll preflight failed:", error);
+    fail(res, 500, "Could not complete the payroll configuration preflight. No payroll run was created.");
+  }
+});
+
+const processPayrollHandler = async (req, res) => {
+    let processingPeriodId = null;
+    let processingToken = null;
     try {
       const year = num(req.body.year);
       const month = num(req.body.month);
 
+      if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only Payroll Manager or HR-authorized Admin may process payroll.");
       if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
         return fail(res, 400, "Enter a valid calendar year (2000–2100) and month (1–12).");
       }
-
+      const preflight = await getPayrollPreflight(year, month);
+      if (!preflight.ready) return res.status(400).json({ message: "Please configure and independently verify all applicable payroll settings before processing this period.", errors: preflight.errors, preflight: preflight.summary });
+      const eligibleIds = preflight.summary.eligibleEmployeeIds || [];
+      const selection = validatePayrollEmployeeSelection(req.body.employeeIds ?? eligibleIds, eligibleIds);
+      if (!selection.valid) return fail(res, 409, selection.reason);
+      const requestedIds = selection.employeeIds;
       const existing = await prisma.payrollPeriod.findUnique({
         where: {
           year_month: {
@@ -5486,7 +6190,11 @@ app.post(
 
       // A payroll period is a unique processing unit. Do not silently run it twice;
       // corrections must use the explicit controlled recalculation/adjustment workflow.
-      if (existing?.status === PayrollStatus.PROCESSING) return fail(res, 409, "Payroll for this year and month has already been created or is processing. Refresh the payroll list before trying again.");
+      if (existing?.status === PayrollStatus.PROCESSING) return fail(res, 409, "Payroll for this year and month is already processing. Refresh the payroll list before trying again.");
+      if (existing?.status === PayrollStatus.FAILED) {
+        const [recordCount, payment] = await Promise.all([prisma.payrollRecord.count({ where: { periodId: existing.id } }), prisma.paymentRecord.findFirst({ where: { payrollRecord: { periodId: existing.id } }, select: { id: true } })]);
+        if (recordCount || payment) return fail(res, 409, "This failed payroll contains financial records or payment history and cannot be retried automatically. Use the adjustment/reversal workflow.");
+      }
       // Payroll records with payment history are immutable through recalculation.
       // Failed/reversed payments are still financial history and must not be erased.
       if (existing) {
@@ -5494,48 +6202,61 @@ app.post(
           where: { payrollRecord: { periodId: existing.id } },
           select: { id: true, status: true },
         });
-        const blockReason = getPayrollRecalculationBlock({
+        const blockReason = existing.status === PayrollStatus.FAILED ? null : getPayrollRecalculationBlock({
           periodStatus: existing.status,
           payment: existingPayment,
         });
         if (blockReason) return fail(res, 409, `${blockReason} Create an adjustment or reversal instead.`);
       }
 
-      const period = await prisma.payrollPeriod.upsert({
-        where: {
-          year_month: {
-            year,
-            month,
-          },
-        },
-        update: {
-          status: PayrollStatus.PROCESSING,
-          hrApprovedById: null,
-          hrApprovedAt: null,
-          adminApprovedById: null,
-          adminApprovedAt: null,
-          paidAt: null,
-          lockedAt: null,
-        },
-        create: {
-          year,
-          month,
-          status: PayrollStatus.PROCESSING,
-        },
-      });
+      // Consume the one-time HR approval only after validation and all preflight/history checks pass.
+      const exception = await consumePayrollException(req, "PROCESS_PAYROLL", year, month);
+      if (!exception.ok) return fail(res, 403, exception.message);
+
+      // Claim the period atomically. A read-then-upsert allowed two simultaneous
+      // requests to overwrite each other's processing token.
+      processingToken = crypto.randomUUID();
+      const claimData = {
+        status: PayrollStatus.PROCESSING,
+        hrApprovedById: null,
+        hrApprovedAt: null,
+        hrReviewNote: null,
+        adminApprovedById: null,
+        adminApprovedAt: null,
+        paidAt: null,
+        lockedAt: null,
+        failureReason: null,
+        processingStartedAt: new Date(),
+        processingToken,
+      };
+      let period;
+      if (existing) {
+        const claimed = await prisma.payrollPeriod.updateMany({
+          where: { id: existing.id, status: existing.status, processingToken: existing.processingToken },
+          data: claimData,
+        });
+        if (claimed.count !== 1) return fail(res, 409, "Another user or process has already changed this payroll run. Refresh the payroll list before trying again.");
+        period = await prisma.payrollPeriod.findUnique({ where: { id: existing.id } });
+      } else {
+        try {
+          period = await prisma.payrollPeriod.create({ data: { year, month, ...claimData } });
+        } catch (claimError) {
+          if (claimError?.code === "P2002") return fail(res, 409, "Payroll for this period was created by another request. Refresh the payroll list before trying again.");
+          throw claimError;
+        }
+      }
+      processingPeriodId = period.id;
 
       const companyProfile = await prisma.companyProfile.findUnique({ where: { id: 1 } });
       const fiscalStartMonth = Number(companyProfile?.taxYearStartMonth || 7);
       const payrollPolicy = { salaryBasis: companyProfile?.salaryBasis || "MONTHLY", enableOvertime: companyProfile?.enableOvertime !== false, enableIncomeTax: companyProfile?.enableIncomeTax !== false, enableSSF: companyProfile?.enableSSF !== false, enableEPF: companyProfile?.enableEPF !== false, enableOtherDeductions: companyProfile?.enableOtherDeductions !== false, enableOtherEmployerContributions: companyProfile?.enableOtherEmployerContributions !== false };
-      const otherEmployerRules = payrollPolicy.enableOtherEmployerContributions ? await prisma.otherEmployerContributionRule.findMany({ where: { isActive: true, isVerified: true, effectiveFrom: { lte: new Date(year, month - 1, 1) }, OR: [{ effectiveTo: null }, { effectiveTo: { gt: new Date(year, month - 1, 1) } }] }, orderBy: { effectiveFrom: "desc" } }) : [];
+      const otherEmployerRules = payrollPolicy.enableOtherEmployerContributions ? await prisma.otherEmployerContributionRule.findMany({ where: { isActive: true, isVerified: true, effectiveFrom: { lte: new Date(year, month - 1, 1) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month, 0) } }] }, orderBy: { effectiveFrom: "desc" } }) : [];
       const fiscalStartYear = month >= fiscalStartMonth ? year : year - 1;
       const currentPeriodKey = year * 12 + month;
       const fiscalStartKey = fiscalStartYear * 12 + fiscalStartMonth;
       const fiscalMonthIndex = ((month - fiscalStartMonth + 12) % 12) + 1;
       const remainingTaxMonths = 13 - fiscalMonthIndex;
-      const fiscalYearLabel = (companyProfile?.currency || "NPR") === "NPR"
-        ? `${fiscalStartYear - 1943}/${String(fiscalStartYear - 1942).slice(-2)}`
-        : `${fiscalStartYear}/${String(fiscalStartYear + 1).slice(-2)}`;
+      const fiscalYearLabel = getFiscalYearLabel(fiscalStartYear, companyProfile?.currency || "NPR");
 
       const taxBrackets = await prisma.taxBracket.findMany({
         where: {
@@ -5543,7 +6264,7 @@ app.post(
           isVerified: true,
           fiscalYear: fiscalYearLabel,
           effectiveFrom: { lte: new Date(year, month - 1, 1) },
-          OR: [{ effectiveTo: null }, { effectiveTo: { gt: new Date(year, month - 1, 1) } }],
+          OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month, 0) } }],
         },
         orderBy: {
           effectiveFrom: "desc",
@@ -5553,7 +6274,7 @@ app.post(
       const latestByLower = new Map();
 
       for (const b of taxBrackets) {
-        const key = String(b.lowerBound);
+        const key = `${String(b.taxCategory || "GENERAL").toUpperCase()}:${String(b.lowerBound)}`;
 
         if (!latestByLower.has(key)) {
           latestByLower.set(key, b);
@@ -5580,14 +6301,22 @@ app.post(
         prisma.employee.findMany({
           where: {
             status: "ACTIVE",
+            id: { in: requestedIds },
+            OR: [{ user: { is: null } }, { user: { is: { isActive: true } } }],
           },
           select: {
             id: true,
             employeeCode: true,
             firstName: true,
             lastName: true,
+            gender: true,
+            maritalStatus: true,
             branchId: true,
             salary: true,
+            deductionAssignments: {
+              where: { status: "ACTIVE", reviewStatus: "APPROVED", effectiveFrom: { lte: new Date(year, month, 0, 23, 59, 59, 999) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month - 1, 1) } }] },
+              include: { rule: true },
+            },
             leaves: {
               where: {
                 status: LeaveStatus.APPROVED,
@@ -5620,11 +6349,14 @@ app.post(
         prisma.workSchedule.findMany({ where: { isActive: true, effectiveFrom: { lt: new Date(year, month, 1) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month - 1, 1) } }] }, orderBy: { effectiveFrom: "desc" } }),
       ]);
 
-      const countWorkingDays = (employee) => {
+      const countWorkingDaysBetween = (employee, rangeStart, rangeEndExclusive) => {
+        const from = new Date(Math.max(dateOnly(rangeStart).getTime(), start.getTime()));
+        const to = new Date(Math.min(dateOnly(rangeEndExclusive).getTime(), end.getTime()));
+        if (to <= from) return 0;
         const applicableHolidays = holidaysForBranch(holidays, employee.branchId);
         const holidaySet = expandHolidayDates(applicableHolidays, start, end);
         let count = 0;
-        for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
+        for (let d = new Date(from); d < to; d.setDate(d.getDate() + 1)) {
           const dayKey = dateOnly(d).getTime();
           if (holidaySet.has(dayKey)) continue;
           const applies = (schedule) => dateOnly(schedule.effectiveFrom).getTime() <= dayKey && (!schedule.effectiveTo || dateOnly(schedule.effectiveTo).getTime() >= dayKey);
@@ -5634,9 +6366,17 @@ app.post(
         }
         return count;
       };
+      const countWorkingDays = (employee) => countWorkingDaysBetween(employee, start, end);
+      const countUnpaidLeaveDays = (employee) => employee.leaves
+        .filter((leave) => leave.payment === LeavePayment.UNPAID)
+        .reduce((sum, leave) => {
+          const leaveEndExclusive = dateOnly(leave.endDate);
+          leaveEndExclusive.setDate(leaveEndExclusive.getDate() + 1);
+          return sum + countWorkingDaysBetween(employee, leave.startDate, leaveEndExclusive);
+        }, 0);
 
       const statutoryCache = new Map();
-      const verifiedTaxProfiles = await prisma.employeeTaxProfile.findMany({ where: { employeeId: { in: employees.map((employee) => employee.id) }, status: TaxProfileStatus.VERIFIED, taxYear: fiscalYearLabel }, select: { id: true, employeeId: true, previousTaxableIncome: true, previousTaxWithheld: true } });
+      const verifiedTaxProfiles = await prisma.employeeTaxProfile.findMany({ where: { employeeId: { in: employees.map((employee) => employee.id) }, status: TaxProfileStatus.VERIFIED, taxYear: fiscalYearLabel }, select: { id: true, employeeId: true, taxCategory: true, previousTaxableIncome: true, previousTaxWithheld: true } });
       const taxProfileByEmployee = new Map(verifiedTaxProfiles.map((profile) => [profile.employeeId, profile]));
       const priorPayrollRecords = await prisma.payrollRecord.findMany({
         where: { employeeId: { in: employees.map((employee) => employee.id) }, period: { is: { year: { in: [fiscalStartYear, year] }, status: { in: [PayrollStatus.PROCESSED, PayrollStatus.HR_APPROVED, PayrollStatus.ADMIN_APPROVED, PayrollStatus.PAID, PayrollStatus.LOCKED] } } } },
@@ -5653,16 +6393,23 @@ app.post(
         priorTaxByEmployee.set(record.employeeId, current);
       }
 
+      const recoveryByEmployee = new Map();
+
       for (const employee of employees) {
         if (!employee.salary) {
           continue;
         }
 
-        const unpaidLeaveDays = employee.leaves
-          .filter((leave) => leave.leaveType.payment === LeavePayment.UNPAID)
-          .reduce((sum, leave) => sum + Number(leave.days), 0);
+        const unpaidLeaveDays = countUnpaidLeaveDays(employee);
 
         const workingDays = countWorkingDays(employee);
+        const employeeTaxCategory = taxProfileByEmployee.get(employee.id)?.taxCategory || "GENERAL";
+        const employeeBrackets = selectTaxBracketsForEmployee(brackets, employeeTaxCategory, employee.gender, employee.maritalStatus);
+        if (payrollPolicy.enableIncomeTax && !employeeBrackets.length) throw new Error(`No active, verified tax bands exist for employee ${employee.id} tax category ${employeeTaxCategory} in FY ${fiscalYearLabel}. Verify the correct schedule or tax profile.`);
+        if (payrollPolicy.enableIncomeTax) {
+          const taxBandCheck = validateProgressiveTaxBrackets(employeeBrackets);
+          if (!taxBandCheck.valid) throw new Error(`The verified tax schedule for category ${employeeTaxCategory} in FY ${fiscalYearLabel} is incomplete or invalid: ${taxBandCheck.reason}`);
+        }
         const statutoryRules = await getEmployeeStatutoryRules(
           employee.id,
           year,
@@ -5675,7 +6422,7 @@ app.post(
         const calc = calculatePayroll({
           salary: employee.salary,
           overtimeRequests: employee.overtimeRequests,
-          taxBrackets: brackets,
+          taxBrackets: employeeBrackets,
           taxableIncomeYTD: priorTaxByEmployee.get(employee.id)?.taxableIncome || 0,
           taxPaidYTD: priorTaxByEmployee.get(employee.id)?.taxPaid || 0,
           remainingMonths: remainingTaxMonths,
@@ -5687,8 +6434,9 @@ app.post(
           policy: payrollPolicy,
           otherEmployerRules,
         });
+        applyPayrollDeductionLines(calc, employee.deductionAssignments || [], [], { year, month, enabled: payrollPolicy.enableOtherDeductions });
 
-        if (!Number.isFinite(Number(calc.net))) {
+        if (!Number.isFinite(Number(calc.net)) || calc.net < 0) {
           throw new Error(
             `Payroll calculation returned an invalid net amount for employee ${employee.id}`,
           );
@@ -5696,6 +6444,8 @@ app.post(
       }
 
       await prisma.$transaction(async (tx) => {
+        const currentClaim = await tx.payrollPeriod.findUnique({ where: { id: period.id }, select: { status: true, processingToken: true } });
+        if (!currentClaim || currentClaim.status !== PayrollStatus.PROCESSING || currentClaim.processingToken !== processingToken) throw new Error("Payroll processing claim expired or was recovered. This worker is no longer authorized to write payroll records.");
         // Recheck inside the write transaction so a payment added after the
         // initial preflight check cannot be silently orphaned by deleteMany.
         const paymentCreatedDuringCalculation = await tx.paymentRecord.findFirst({
@@ -5709,6 +6459,11 @@ app.post(
         if (transactionBlock) throw new Error(`Payroll recalculation aborted: ${transactionBlock}`);
         const existingContributionDeposit = await tx.contributionDeposit.findFirst({ where: { contribution: { is: { payrollRecord: { is: { periodId: period.id } } } } }, select: { id: true } });
         if (existingContributionDeposit) throw new Error("Payroll recalculation aborted: statutory contribution deposit history exists. Preserve it and use an adjustment entry instead.");
+        const priorRecoveryLines = await tx.payrollRecordDeduction.findMany({ where: { payrollRecord: { periodId: period.id }, recoveryAdjustmentId: { not: null } }, select: { recoveryAdjustmentId: true, amount: true } });
+        const priorRecoveryTotals = new Map();
+        for (const line of priorRecoveryLines) priorRecoveryTotals.set(line.recoveryAdjustmentId, (priorRecoveryTotals.get(line.recoveryAdjustmentId) || 0) + Number(line.amount));
+        for (const [adjustmentId, amount] of priorRecoveryTotals) await tx.payrollAdjustment.update({ where: { id: adjustmentId }, data: { recoveredAmount: { decrement: amount } } });
+
         await tx.payrollContribution.deleteMany({ where: { payrollRecord: { is: { periodId: period.id } } } });
 
         await tx.payrollRecord.deleteMany({
@@ -5717,22 +6472,40 @@ app.post(
           },
         });
 
+        const txRecoveryRows = await tx.payrollAdjustment.findMany({
+          where: { status: "APPROVED", type: "RECOVERY", payrollRecord: { employeeId: { in: employees.map((employee) => employee.id) } } },
+          include: { payrollRecord: { select: { employeeId: true, period: { select: { year: true, month: true } } } } },
+          orderBy: { createdAt: "asc" },
+        });
+        const txRecoveryByEmployee = new Map();
+        for (const recovery of txRecoveryRows) {
+          const originalPeriodKey = recovery.payrollRecord.period.year * 12 + recovery.payrollRecord.period.month;
+          if (originalPeriodKey >= currentPeriodKey) continue;
+          const balance = Math.max(0, Number(recovery.amount) - Number(recovery.recoveredAmount || 0));
+          if (balance > 0) {
+            const list = txRecoveryByEmployee.get(recovery.payrollRecord.employeeId) || [];
+            list.push({ id: recovery.id, amount: Number(recovery.amount), balance });
+            txRecoveryByEmployee.set(recovery.payrollRecord.employeeId, list);
+          }
+        }
+
         for (const e of employees) {
           if (!e.salary) {
             continue;
           }
 
-          const unpaidLeaveDays = e.leaves
-            .filter((l) => l.leaveType.payment === LeavePayment.UNPAID)
-            .reduce((sum, l) => sum + Number(l.days), 0);
+          const unpaidLeaveDays = countUnpaidLeaveDays(e);
 
           const statutoryRules = statutoryCache.get(e.id) || [];
           const workingDays = countWorkingDays(e);
 
+          const employeeTaxCategory = taxProfileByEmployee.get(e.id)?.taxCategory || "GENERAL";
+          const employeeBrackets = selectTaxBracketsForEmployee(brackets, employeeTaxCategory, e.gender, e.maritalStatus);
+          if (payrollPolicy.enableIncomeTax && !employeeBrackets.length) throw new Error(`No active, verified tax bands exist for employee ${e.id} tax category ${employeeTaxCategory} in FY ${fiscalYearLabel}.`);
           const calc = calculatePayroll({
             salary: e.salary,
             overtimeRequests: e.overtimeRequests,
-            taxBrackets: brackets,
+            taxBrackets: employeeBrackets,
             taxableIncomeYTD: priorTaxByEmployee.get(e.id)?.taxableIncome || 0,
             taxPaidYTD: priorTaxByEmployee.get(e.id)?.taxPaid || 0,
             remainingMonths: remainingTaxMonths,
@@ -5744,6 +6517,8 @@ app.post(
             policy: payrollPolicy,
             otherEmployerRules,
           });
+          const assignedDeductions = applyPayrollDeductionLines(calc, e.deductionAssignments || [], txRecoveryByEmployee.get(e.id) || [], { year, month, enabled: payrollPolicy.enableOtherDeductions });
+          if (!Number.isFinite(Number(calc.net)) || calc.net < 0) throw new Error(`Employee deductions exceed net pay for employee ${e.id}`);
 
           const record = await tx.payrollRecord.create({
             data: {
@@ -5779,12 +6554,20 @@ app.post(
                 payrollPolicy,
                 effectiveFrom: e.salary.effectiveFrom.toISOString(),
               },
-              taxBracketSnapshot: brackets.map((b) => ({ id: b.id, label: b.label, lowerBound: Number(b.lowerBound), upperBound: b.upperBound == null ? null : Number(b.upperBound), rate: Number(b.rate), fixedTax: Number(b.fixedTax || 0), fiscalYear: b.fiscalYear, effectiveFrom: b.effectiveFrom.toISOString(), effectiveTo: b.effectiveTo?.toISOString() || null, authority: b.authority, sourceUrl: b.sourceUrl })),
+              taxBracketSnapshot: employeeBrackets.map((b) => ({ id: b.id, label: b.label, taxCategory: b.taxCategory, genderCriteria: b.genderCriteria || "ANY", maritalStatusCriteria: b.maritalStatusCriteria || "ANY", scheduleVersion: b.scheduleVersion || 1, lowerBound: Number(b.lowerBound), upperBound: b.upperBound == null ? null : Number(b.upperBound), rate: Number(b.rate), fixedTax: Number(b.fixedTax || 0), fiscalYear: b.fiscalYear, effectiveFrom: b.effectiveFrom.toISOString(), effectiveTo: b.effectiveTo?.toISOString() || null, authority: b.authority, sourceUrl: b.sourceUrl })),
               statutorySnapshot: statutoryRules.map((rule) => ({ id: rule.id, enrollmentId: rule.enrollmentId, scheme: rule.scheme, version: rule.version, employeeRate: Number(rule.employeeRate), employerRate: Number(rule.employerRate), baseType: rule.baseType, baseDefinition: rule.baseDefinition, effectiveFrom: rule.effectiveFrom?.toISOString?.() || null, effectiveTo: rule.effectiveTo?.toISOString?.() || null })),
-              calculationSnapshot: { workSchedules: workSchedules.filter((schedule) => schedule.branchId === e.branchId || schedule.branchId === null).map((schedule) => ({ id: schedule.id, name: schedule.name, branchId: schedule.branchId, workingWeekdays: schedule.workingWeekdays, effectiveFrom: schedule.effectiveFrom.toISOString(), effectiveTo: schedule.effectiveTo?.toISOString() || null })), holidays: holidays.filter((holiday) => holiday.branchId === null || holiday.branchId === e.branchId).map((holiday) => ({ startDate: holiday.holidayDate.toISOString(), endDate: (holiday.endDate || holiday.holidayDate).toISOString(), branchId: holiday.branchId })), salaryBasis: calc.salaryBasis, basicSalaryBasis: calc.basicSalaryBasis, allowancesSalaryBasis: calc.allowancesSalaryBasis, salaryBasisDivisor: calc.salaryBasisDivisor, payrollPolicy, overtimeEnabled: calc.overtimeEnabled, taxEnabled: calc.taxEnabled, statutoryPolicy: calc.statutoryPolicy, workingDays, unpaidLeaveDays, overtimeRequests: e.overtimeRequests.map((o) => ({ date: o.overtimeDate.toISOString(), hours: Number(o.durationHours) })), taxableIncomeYTD: calc.taxableIncomeYTD, taxPaidYTD: calc.taxPaidYTD, taxProfileId: priorTaxByEmployee.get(e.id)?.taxProfileId || null, annualTaxableIncome: calc.annualTaxableIncome, annualTaxLiability: calc.annualTaxLiability, remainingTaxMonths: calc.remainingMonths, fiscalYearLabel, fiscalStartMonth, gross: calc.gross, customComponents: calc.customComponents, customEarnings: calc.customEarnings, customDeductions: calc.customDeductions, net: calc.net, tax: calc.tax, employeeSSF: calc.employeeSSF, employerSSF: calc.employerSSF, employeePF: calc.employeePF, employerPF: calc.employerPF, employerOtherContributions: calc.employerOtherContributions, otherEmployerContributions: calc.otherEmployerContributions },
+              calculationSnapshot: { workSchedules: workSchedules.filter((schedule) => schedule.branchId === e.branchId || schedule.branchId === null).map((schedule) => ({ id: schedule.id, name: schedule.name, branchId: schedule.branchId, workingWeekdays: schedule.workingWeekdays, effectiveFrom: schedule.effectiveFrom.toISOString(), effectiveTo: schedule.effectiveTo?.toISOString() || null })), holidays: holidays.filter((holiday) => holiday.branchId === null || holiday.branchId === e.branchId).map((holiday) => ({ startDate: holiday.holidayDate.toISOString(), endDate: (holiday.endDate || holiday.holidayDate).toISOString(), branchId: holiday.branchId })), salaryBasis: calc.salaryBasis, basicSalaryBasis: calc.basicSalaryBasis, allowancesSalaryBasis: calc.allowancesSalaryBasis, salaryBasisDivisor: calc.salaryBasisDivisor, payrollPolicy, overtimeEnabled: calc.overtimeEnabled, taxEnabled: calc.taxEnabled, statutoryPolicy: calc.statutoryPolicy, workingDays, unpaidLeaveDays, overtimeRequests: e.overtimeRequests.map((o) => ({ date: o.overtimeDate.toISOString(), hours: Number(o.durationHours) })), taxableIncomeYTD: calc.taxableIncomeYTD, taxPaidYTD: calc.taxPaidYTD, taxProfileId: priorTaxByEmployee.get(e.id)?.taxProfileId || null, taxCategory: employeeTaxCategory, annualTaxableIncome: calc.annualTaxableIncome, annualTaxLiability: calc.annualTaxLiability, remainingTaxMonths: calc.remainingMonths, fiscalYearLabel, fiscalStartMonth, gross: calc.gross, customComponents: calc.customComponents, customEarnings: calc.customEarnings, customDeductions: calc.customDeductions, employeeDeductionLines: assignedDeductions.map((line) => ({ name: line.name, amount: line.amount, calculationSnapshot: line.calculationSnapshot })), net: calc.net, tax: calc.tax, employeeSSF: calc.employeeSSF, employerSSF: calc.employerSSF, employeePF: calc.employeePF, employerPF: calc.employerPF, employerOtherContributions: calc.employerOtherContributions, otherEmployerContributions: calc.otherEmployerContributions },
               payslip: { create: {} },
+              deductionLines: assignedDeductions.length ? { create: assignedDeductions.map((line) => ({ ruleId: line.ruleId || null, assignmentId: line.assignmentId || null, recoveryAdjustmentId: line.recoveryAdjustmentId || null, name: line.name, amount: line.amount, calculationSnapshot: line.calculationSnapshot })) } : undefined,
             },
           });
+
+          for (const recoveryLine of assignedDeductions.filter((line) => line.recoveryAdjustmentId)) {
+            await tx.payrollAdjustment.update({ where: { id: recoveryLine.recoveryAdjustmentId }, data: { recoveredAmount: { increment: Number(recoveryLine.amount) } } });
+          }
+          for (const deductionLine of assignedDeductions.filter((line) => line.assignmentId && line.calculationSnapshot?.recoveryBalanceBefore != null)) {
+            await tx.employeeDeductionAssignment.update({ where: { id: deductionLine.assignmentId }, data: { recoveredAmount: { increment: Number(deductionLine.amount) } } });
+          }
 
           for (const rule of statutoryRules) {
             const schemeResult = String(rule.scheme).toUpperCase() === "SSF"
@@ -5820,7 +6603,7 @@ app.post(
               .catch(() => {});
           }
         }
-      });
+      }, { isolationLevel: "Serializable" });
 
       const out = await prisma.payrollPeriod.update({
         where: {
@@ -5828,6 +6611,9 @@ app.post(
         },
         data: {
           status: PayrollStatus.PROCESSED,
+          processingStartedAt: null,
+          processingToken: null,
+          failureReason: null,
         },
         include: {
           _count: {
@@ -5848,43 +6634,110 @@ app.post(
       res.json(out);
     } catch (e) {
       console.error(e);
-
-      fail(res, 400, e.message || "Payroll processing failed");
+      if (processingPeriodId) {
+        try {
+          const [recordCount, payment] = await Promise.all([prisma.payrollRecord.count({ where: { periodId: processingPeriodId } }), prisma.paymentRecord.findFirst({ where: { payrollRecord: { periodId: processingPeriodId } }, select: { id: true } })]);
+          if (recordCount === 0 && !payment) await prisma.payrollPeriod.updateMany({ where: { id: processingPeriodId, status: PayrollStatus.PROCESSING, processingToken }, data: { status: PayrollStatus.FAILED, processingToken: null, processingStartedAt: null, failureReason: String(e.message || "Payroll processing failed").slice(0, 1000) } });
+        } catch (recoveryError) { console.error("Could not mark failed payroll period as recoverable", recoveryError); }
+      }
+      fail(res, 400, e.message || "Payroll processing failed. The period will be marked recoverable when no financial records were created.");
     }
-  },
-);
+};
+
+app.post("/api/payroll/process", auth, permission("PAYROLL_PROCESS"), processPayrollHandler);
+
+app.post("/api/payroll/:id/reprocess", auth, permission("PAYROLL_PROCESS"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const period = await prisma.payrollPeriod.findUnique({ where: { id } });
+    if (!period) return fail(res, 404, "Payroll period not found.");
+    if (![PayrollStatus.DRAFT, PayrollStatus.FAILED].includes(period.status)) return fail(res, 409, "Only Draft or Failed payroll can be reprocessed. Approved, paid or locked payroll requires the controlled correction/reversal workflow.");
+    req.body = { year: period.year, month: period.month };
+    return processPayrollHandler(req, res);
+  } catch (error) {
+    return fail(res, 400, error.message || "Could not reprocess payroll.");
+  }
+});
+
+app.post("/api/payroll/:id/delete", auth, allow(Role.PAYROLL_MANAGER), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const period = await prisma.payrollPeriod.findUnique({ where: { id } });
+    if (!period) return fail(res, 404, "Payroll period not found.");
+    if (![PayrollStatus.DRAFT, PayrollStatus.FAILED].includes(period.status)) return fail(res, 409, "Only Draft or Failed payroll runs can be deleted. Processed, approved, paid or locked payroll must use the controlled correction/reversal workflow.");
+    const [recordCount, payment, deposits] = await Promise.all([
+      prisma.payrollRecord.count({ where: { periodId: id } }),
+      prisma.paymentRecord.findFirst({ where: { payrollRecord: { periodId: id } }, select: { id: true } }),
+      prisma.contributionDeposit.findFirst({ where: { contribution: { is: { payrollRecord: { is: { periodId: id } } } } }, select: { id: true } }),
+    ]);
+    if (recordCount || payment || deposits) return fail(res, 409, "This payroll run has financial records, payment history or contribution deposits. It cannot be deleted. Use the controlled correction/reversal workflow.");
+    const deletedPeriod = { id: period.id, year: period.year, month: period.month, previousStatus: period.status };
+    const deleted = await prisma.payrollPeriod.deleteMany({ where: { id, status: period.status, processingToken: period.processingToken } });
+    if (deleted.count !== 1) return fail(res, 409, "This payroll run changed while deletion was being attempted. Refresh and try again.");
+    await audit(req, "PAYROLL_RUN_DELETED", "PAYROLL", id, { ...deletedPeriod, reason: String(req.body?.reason || "Deleted by authorized payroll user").slice(0, 500) });
+    return res.json({ success: true, ...deletedPeriod });
+  } catch (error) {
+    return fail(res, 400, error.message || "Could not delete payroll run.");
+  }
+});
+
+app.post("/api/payroll/:id/recover", auth, allow(Role.PAYROLL_MANAGER), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const period = await prisma.payrollPeriod.findUnique({ where: { id } });
+    if (!period || period.status !== PayrollStatus.PROCESSING) return fail(res, 409, "Only a currently processing payroll period can be recovered.");
+    const staleSince = period.processingStartedAt || period.updatedAt || period.createdAt;
+    const ageMs = staleSince ? Date.now() - staleSince.getTime() : 0;
+    if (ageMs < 15 * 60 * 1000) return fail(res, 409, "This payroll run has not been inactive for 15 minutes. Wait before recovering it.");
+    const [recordCount, payment, deposits] = await Promise.all([
+      prisma.payrollRecord.count({ where: { periodId: id } }),
+      prisma.paymentRecord.findFirst({ where: { payrollRecord: { periodId: id } }, select: { id: true } }),
+      prisma.contributionDeposit.findFirst({ where: { contribution: { is: { payrollRecord: { is: { periodId: id } } } } }, select: { id: true } }),
+    ]);
+    if (recordCount || payment || deposits) return fail(res, 409, "This period contains payroll, payment or contribution-deposit records. It cannot be automatically recovered; use the adjustment/reversal workflow.");
+    const result = await prisma.payrollPeriod.updateMany({ where: { id, status: PayrollStatus.PROCESSING, processingToken: period.processingToken }, data: { status: PayrollStatus.FAILED, processingToken: null, processingStartedAt: null, failureReason: "Recovered after the processing claim became stale. Safe retry is available because no financial records exist." } });
+    if (!result.count) return fail(res, 409, "The payroll processing claim changed while recovery was being attempted. Refresh and try again.");
+    await audit(req, "PAYROLL_PROCESSING_RECOVERED", "PAYROLL", id, { previousToken: period.processingToken, reason: "Stale processing claim with no financial records" });
+    res.json({ id, status: PayrollStatus.FAILED, retryAllowed: true });
+  } catch (error) { fail(res, 400, error.message || "Could not recover payroll period"); }
+});
+
+app.post("/api/payroll/:id/cancel", auth, allow(Role.PAYROLL_MANAGER), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const period = await prisma.payrollPeriod.findUnique({ where: { id } });
+    if (!period || period.status !== PayrollStatus.FAILED) return fail(res, 409, "Only a failed payroll period can be cancelled.");
+    const [recordCount, payment, deposits] = await Promise.all([
+      prisma.payrollRecord.count({ where: { periodId: id } }),
+      prisma.paymentRecord.findFirst({ where: { payrollRecord: { periodId: id } }, select: { id: true } }),
+      prisma.contributionDeposit.findFirst({ where: { contribution: { is: { payrollRecord: { is: { periodId: id } } } } }, select: { id: true } }),
+    ]);
+    if (recordCount || payment || deposits) return fail(res, 409, "This period contains financial history and cannot be cancelled or deleted. Use adjustments/reversals instead.");
+    const cancelled = await prisma.payrollPeriod.updateMany({
+      where: { id, status: PayrollStatus.FAILED, processingToken: period.processingToken },
+      data: { status: PayrollStatus.DRAFT, failureReason: null, processingToken: null, processingStartedAt: null },
+    });
+    if (cancelled.count !== 1) return fail(res, 409, "This payroll run changed while cancellation was being attempted. Refresh and try again.");
+    const updated = await prisma.payrollPeriod.findUnique({ where: { id } });
+    await audit(req, "PAYROLL_FAILED_RUN_CANCELLED", "PAYROLL", id, { reason: String(req.body.reason || "Cancelled by authorized payroll user") });
+    res.json(updated);
+  } catch (error) { fail(res, 400, error.message || "Could not cancel failed payroll period"); }
+});
 
 app.post(
   "/api/payroll/:id/hr-approve",
   auth,
-  permission("PAYROLL_APPROVE"),
+  allow(Role.HR),
   async (req, res) => {
     try {
-      const p = await prisma.payrollPeriod.findUnique({
-        where: {
-          id: num(req.params.id),
-        },
-      });
-
-      if (!p || p.status !== PayrollStatus.PROCESSED) {
-        return fail(res, 400, "Payroll is not ready for HR approval");
-      }
-
-      const x = await prisma.payrollPeriod.update({
-        where: {
-          id: p.id,
-        },
-        data: {
-          status: PayrollStatus.HR_APPROVED,
-          hrApprovedById: req.user.id,
-          hrApprovedAt: new Date(),
-        },
-      });
-
-      await audit(req, "PAYROLL_APPROVED", "PAYROLL", p.id, {
-        stage: "HR",
-      });
-
+      const p = await prisma.payrollPeriod.findUnique({ where: { id: num(req.params.id) } });
+      if (!p || p.status !== PayrollStatus.PROCESSED) return fail(res, 400, "Payroll is not ready for HR evidence review");
+      const reviewNote = String(req.body.reviewNote || "").trim();
+      if (reviewNote.length < 10) return fail(res, 400, "HR must record an evidence review note of at least 10 characters before forwarding payroll to Admin.");
+      const changed = await prisma.payrollPeriod.updateMany({ where: { id: p.id, status: PayrollStatus.PROCESSED }, data: { status: PayrollStatus.HR_APPROVED, hrApprovedById: req.user.id, hrApprovedAt: new Date(), hrReviewNote: reviewNote } });
+      if (changed.count !== 1) return fail(res, 409, "Another reviewer has already changed this payroll period. Refresh and review again.");
+      const x = await prisma.payrollPeriod.findUnique({ where: { id: p.id } });
+      await audit(req, "PAYROLL_HR_EVIDENCE_REVIEWED", "PAYROLL", p.id, { stage: "HR_EVIDENCE_REVIEW", reviewNote });
       res.json(x);
     } catch {
       fail(res, 400, "HR approval failed");
@@ -5904,25 +6757,14 @@ app.post(
         },
       });
 
-      if (!p || p.status !== PayrollStatus.HR_APPROVED) {
-        return fail(res, 400, "Payroll requires HR approval first");
+      if (!p || p.status !== PayrollStatus.HR_APPROVED || !String(p.hrReviewNote || "").trim()) {
+        return fail(res, 400, "Payroll requires HR evidence review and a recorded review note before Admin approval");
       }
 
-      const x = await prisma.payrollPeriod.update({
-        where: {
-          id: p.id,
-        },
-        data: {
-          status: PayrollStatus.ADMIN_APPROVED,
-          adminApprovedById: req.user.id,
-          adminApprovedAt: new Date(),
-        },
-      });
-
-      await audit(req, "PAYROLL_APPROVED", "PAYROLL", p.id, {
-        stage: "ADMIN",
-      });
-
+      const changed = await prisma.payrollPeriod.updateMany({ where: { id: p.id, status: PayrollStatus.HR_APPROVED }, data: { status: PayrollStatus.ADMIN_APPROVED, adminApprovedById: req.user.id, adminApprovedAt: new Date() } });
+      if (changed.count !== 1) return fail(res, 409, "Another reviewer has already changed this payroll period. Refresh and review again.");
+      const x = await prisma.payrollPeriod.findUnique({ where: { id: p.id } });
+      await audit(req, "PAYROLL_APPROVED", "PAYROLL", p.id, { stage: "ADMIN" });
       res.json(x);
     } catch {
       fail(res, 400, "Admin approval failed");
@@ -5937,21 +6779,39 @@ app.post(
   async (req, res) => {
     try {
       const periodId = num(req.params.id);
-      const period = await prisma.payrollPeriod.findUnique({ where: { id: periodId }, include: { records: true } });
+      if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only Payroll Manager or HR-authorized Admin may initiate payments.");
+      const period = await prisma.payrollPeriod.findUnique({ where: { id: periodId }, include: { records: { include: { adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } } } } } });
       if (!period || period.status !== PayrollStatus.ADMIN_APPROVED) return fail(res, 400, "Payroll requires HR and Admin approval before payment can be initiated");
+      const requestedEmployeeIds = Array.isArray(req.body.employeeIds) ? [...new Set(req.body.employeeIds.map(Number))] : null;
+      if (requestedEmployeeIds && (!requestedEmployeeIds.length || requestedEmployeeIds.some((id) => !Number.isInteger(id) || id <= 0))) return fail(res, 400, "Select at least one valid employee for this payment batch.");
+      const selectedRecords = requestedEmployeeIds ? period.records.filter((record) => requestedEmployeeIds.includes(record.employeeId)) : period.records;
+      if (requestedEmployeeIds && selectedRecords.length !== requestedEmployeeIds.length) return fail(res, 400, "One or more selected employees do not belong to this payroll period.");
       const method = Object.values(PaymentMethod).includes(req.body.method) ? req.body.method : PaymentMethod.BANK_TRANSFER;
       const paymentDate = req.body.paymentDate ? new Date(req.body.paymentDate) : new Date();
       if (Number.isNaN(paymentDate.getTime())) return fail(res, 400, "A valid payment date is required");
+      const outstandingChecks = await Promise.all(selectedRecords.map(async (record) => {
+        const prior = await prisma.paymentRecord.findMany({ where: { payrollRecordId: record.id }, select: { amount: true, status: true } });
+        const paid = prior.reduce((sum, item) => sum + ( [PaymentStatus.FAILED, PaymentStatus.REVERSED].includes(item.status) ? 0 : Number(item.amount) ), 0);
+        const adjustedNet = Math.max(0, Number(record.net) + (record.adjustments || []).reduce((sum, row) => sum + Number(row.impactAmount || 0), 0));
+        return Math.max(0, adjustedNet - paid);
+      }));
+      if (!outstandingChecks.some((amount) => amount > 0)) return fail(res, 409, "No outstanding employee balances were found for this payroll period");
+      const exception = await consumePayrollException(req, "INITIATE_PAYMENT", period.year, period.month);
+      if (!exception.ok) return fail(res, 403, exception.message);
       const created = [];
+      let paymentBatch = null;
       await prisma.$transaction(async (tx) => {
-        for (const record of period.records) {
+        paymentBatch = await tx.paymentBatch.create({ data: { payrollPeriodId: period.id, reference: String(req.body.batchReference || req.body.transactionRef || "").trim() || null, notes: String(req.body.notes || "").trim() || null, initiatedById: req.user.id } });
+        for (const record of selectedRecords) {
           const prior = await tx.paymentRecord.findMany({ where: { payrollRecordId: record.id, status: { notIn: [PaymentStatus.FAILED, PaymentStatus.REVERSED] } }, select: { amount: true } });
           const paidSoFar = prior.reduce((sum, item) => sum + Number(item.amount), 0);
-          const remaining = Math.max(0, Number(record.net) - paidSoFar);
+          const adjustedNet = Math.max(0, Number(record.net) + (record.adjustments || []).reduce((sum, row) => sum + Number(row.impactAmount || 0), 0));
+          const remaining = Math.max(0, adjustedNet - paidSoFar);
           if (remaining <= 0) continue;
           const payment = await tx.paymentRecord.create({
             data: {
               payrollRecordId: record.id,
+              batchId: paymentBatch.id,
               amount: remaining,
               method,
               paymentDate,
@@ -5959,18 +6819,20 @@ app.post(
               notes: String(req.body.notes || "").trim() || null,
               initiatedById: req.user.id,
               status: PaymentStatus.PROCESSING,
-              events: { create: { actorId: req.user.id, action: "PAYMENT_INITIATED", toStatus: PaymentStatus.PROCESSING, details: { method, amount: remaining } } },
+              events: { create: { actorId: req.user.id, action: "PAYMENT_INITIATED", toStatus: PaymentStatus.PROCESSING, details: { method, amount: remaining, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null } } },
             },
           });
           created.push(payment);
         }
+        if (!created.length) throw new Error("No outstanding employee balances were found for this payroll period");
       }, { isolationLevel: "Serializable" });
       if (!created.length) return fail(res, 409, "No outstanding employee balances were found for this payroll period");
-      const employeeIds = period.records.map((r) => r.employeeId);
+      const createdRecordIds = new Set(created.map((payment) => payment.payrollRecordId));
+      const employeeIds = selectedRecords.filter((record) => createdRecordIds.has(record.id)).map((record) => record.employeeId);
       const employeeUsers = await prisma.user.findMany({ where: { employeeId: { in: employeeIds } }, select: { id: true } });
-      await Promise.all(employeeUsers.map((u) => notify(u.id, "Salary payment initiated", `A salary payment for ${period.year}-${String(period.month).padStart(2, "0")} has been initiated. It will be marked paid only after independent verification.`, "PAYMENT")));
-      await audit(req, "PAYMENT_BATCH_INITIATED", "PAYROLL", periodId, { count: created.length, method });
-      res.status(201).json({ message: "Payment batch initiated. Payroll is not marked paid until payments are verified.", paymentsCreated: created.length, payments: created });
+      await Promise.all(employeeUsers.map((u) => notify(u.id, "Salary payment initiated", `A salary payment for ${period.year}-${String(period.month).padStart(2, "0")} has been initiated. It will be fully approved only after independent evidence verification and your receipt confirmation with evidence.`, "PAYMENT")));
+      await audit(req, "PAYMENT_BATCH_INITIATED", "PAYROLL", periodId, { batchId: paymentBatch.id, count: created.length, employeeIds, method, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null });
+      res.status(201).json({ message: "Payment batch initiated. Payroll is not marked paid until payments are verified.", batch: paymentBatch, paymentsCreated: created.length, payments: created });
     } catch (e) {
       console.error("Payment batch initiation:", e);
       fail(res, 400, e.message || "Could not initiate payment batch");
@@ -5979,11 +6841,12 @@ app.post(
 );
 
 async function refreshPayrollPaymentStatus(periodId) {
-  const records = await prisma.payrollRecord.findMany({ where: { periodId }, include: { payments: true } });
+  const records = await prisma.payrollRecord.findMany({ where: { periodId }, include: { payments: true, adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } } } });
   const fullyCovered = records.length > 0 && records.every((record) => {
     const settled = record.payments.filter((p) => isPaymentSettledForPayroll(p.status)).reduce((sum, p) => sum + Number(p.amount), 0);
     const hasDispute = record.payments.some((p) => p.status === PaymentStatus.DISPUTED);
-    return !hasDispute && settled >= Number(record.net);
+    const adjustedNet = Math.max(0, Number(record.net) + record.adjustments.reduce((sum, row) => sum + Number(row.impactAmount || 0), 0));
+    return !hasDispute && settled >= adjustedNet;
   });
   if (fullyCovered) {
     await prisma.payrollPeriod.updateMany({ where: { id: periodId, status: { in: [PayrollStatus.ADMIN_APPROVED, PayrollStatus.PAID] } }, data: { status: PayrollStatus.PAID, paidAt: new Date() } });
@@ -5996,19 +6859,34 @@ async function refreshPayrollPaymentStatus(periodId) {
 
 app.post("/api/payroll-records/:id/payments", auth, permission("PAYROLL_PAY"), async (req, res) => {
   try {
-    const record = await prisma.payrollRecord.findUnique({ where: { id: num(req.params.id) }, include: { period: true } });
+    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only Payroll Manager or HR-authorized Admin may initiate payments.");
+    const record = await prisma.payrollRecord.findUnique({ where: { id: num(req.params.id) }, include: { period: true, adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } }, payments: { select: { amount: true, status: true } } } });
     if (!record || ![PayrollStatus.ADMIN_APPROVED, PayrollStatus.LOCKED].includes(record.period.status)) return fail(res, 409, "Payments can only be added to an Admin-approved payroll period or a locked period with an outstanding reversed/failed payment balance");
     const method = Object.values(PaymentMethod).includes(req.body.method) ? req.body.method : PaymentMethod.BANK_TRANSFER;
     const amount = Number(req.body.amount);
     if (!Number.isFinite(amount) || amount <= 0 || amount > 999999999999) return fail(res, 400, "Enter a valid positive payment amount within the supported limit");
     if (req.body.paymentDate) { const dateCheck = parseStrictDate(req.body.paymentDate, "Payment date"); if (!dateCheck.valid) return fail(res, 400, dateCheck.message); }
+    const adjustedNetBefore = Math.max(0, Number(record.net) + record.adjustments.reduce((sum, row) => sum + Number(row.impactAmount || 0), 0));
+    const balanceBefore = calculatePaymentBalance(adjustedNetBefore, record.payments);
+    if (amount > balanceBefore.remaining) return fail(res, 400, `Amount exceeds the remaining payable balance of NPR ${formatNepalNumber(balanceBefore.remaining, 2)}`);
+    const exception = await consumePayrollException(req, "INITIATE_PAYMENT", record.period.year, record.period.month);
+    if (!exception.ok) return fail(res, 403, exception.message);
     const { payment, remaining } = await prisma.$transaction(async (tx) => {
-      const current = await tx.payrollRecord.findUnique({ where: { id: record.id }, include: { period: true } });
+      const current = await tx.payrollRecord.findUnique({ where: { id: record.id }, include: { period: true, adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } } } });
       if (!current || ![PayrollStatus.ADMIN_APPROVED, PayrollStatus.LOCKED].includes(current.period.status)) throw new Error("Payroll is no longer eligible for payment");
       const prior = await tx.paymentRecord.findMany({ where: { payrollRecordId: current.id }, select: { amount: true, status: true } });
-      const balance = calculatePaymentBalance(current.net, prior);
+      const adjustedNet = Math.max(0, Number(current.net) + current.adjustments.reduce((sum, row) => sum + Number(row.impactAmount || 0), 0));
+      const balance = calculatePaymentBalance(adjustedNet, prior);
       if (amount > balance.remaining) throw new Error(`Amount exceeds the remaining payable balance of NPR ${formatNepalNumber(balance.remaining, 2)}`);
-      const created = await tx.paymentRecord.create({ data: { payrollRecordId: current.id, amount, method, paymentDate: req.body.paymentDate ? new Date(req.body.paymentDate) : new Date(), transactionRef: String(req.body.transactionRef || "").trim() || null, notes: String(req.body.notes || "").trim() || null, initiatedById: req.user.id, status: PaymentStatus.PROCESSING, events: { create: { actorId: req.user.id, action: "PARTIAL_PAYMENT_INITIATED", toStatus: PaymentStatus.PROCESSING, details: { amount, remainingBefore: balance.remaining, method } } } } });
+      let replacementOfId = null;
+      if (req.body.replacementForPaymentId) {
+        const original = await tx.paymentRecord.findUnique({ where: { id: num(req.body.replacementForPaymentId) } });
+        if (!original || original.payrollRecordId !== current.id || original.status !== PaymentStatus.REVERSED) throw new Error("A replacement must reference a reversed payment for the same employee and payroll period.");
+        const alreadyReplaced = await tx.paymentRecord.findFirst({ where: { replacementOfId: original.id }, select: { id: true } });
+        if (alreadyReplaced) throw new Error("A replacement payment is already linked to this reversed payment.");
+        replacementOfId = original.id;
+      }
+      const created = await tx.paymentRecord.create({ data: { payrollRecordId: current.id, amount, method, replacementOfId, paymentDate: req.body.paymentDate ? new Date(req.body.paymentDate) : new Date(), transactionRef: String(req.body.transactionRef || "").trim() || null, notes: String(req.body.notes || "").trim() || null, initiatedById: req.user.id, status: PaymentStatus.PROCESSING, events: { create: { actorId: req.user.id, action: replacementOfId ? "REPLACEMENT_PAYMENT_INITIATED" : "PARTIAL_PAYMENT_INITIATED", toStatus: PaymentStatus.PROCESSING, details: { amount, remainingBefore: balance.remaining, method, replacementOfId, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null } } } } });
       return { payment: created, remaining: balance.remaining };
     }, { isolationLevel: "Serializable" });
     const employeeUser = await prisma.user.findUnique({ where: { employeeId: record.employeeId }, select: { id: true } });
@@ -6018,34 +6896,83 @@ app.post("/api/payroll-records/:id/payments", auth, permission("PAYROLL_PAY"), a
   } catch (e) { console.error(e); fail(res, 400, e.message || "Could not initiate additional payment"); }
 });
 
-app.get("/api/payments", auth, anyPermission("PAYMENT_VIEW", "PAYMENT_INITIATE", "PAYMENT_VERIFY", "PAYMENT_RECONCILE", "PAYSLIP_VIEW"), async (req, res) => {
+app.get("/api/payments", auth, allow(Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER, Role.EMPLOYEE), async (req, res) => {
   try {
     const isStaff = req.user.role !== Role.EMPLOYEE;
     const where = isStaff ? {} : { payrollRecord: { employeeId: req.user.employeeId || -1 } };
     if (req.query.periodId) where.payrollRecord = { ...(where.payrollRecord || {}), periodId: num(req.query.periodId) };
     if (req.query.status) where.status = req.query.status;
-    const rows = await prisma.paymentRecord.findMany({ where, include: { payrollRecord: { include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } }, period: true, payments: { select: { amount: true, status: true } } } }, evidence: true, events: { orderBy: { createdAt: "asc" }, include: { actor: { select: { email: true, role: true } } } }, disputes: true, initiatedBy: { select: { email: true, role: true } }, verifiedBy: { select: { email: true, role: true } } }, orderBy: { createdAt: "desc" }, take: 1000 });
-    res.json(rows);
+    const rows = await prisma.paymentRecord.findMany({ where, include: { payrollRecord: { include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } }, period: true, payments: { select: { amount: true, status: true } } } }, evidence: true, batch: { include: { evidence: { where: { isCurrent: true } } } }, events: { orderBy: { createdAt: "asc" }, include: { actor: { select: { email: true, role: true } } } }, disputes: true, initiatedBy: { select: { email: true, role: true } }, verifiedBy: { select: { email: true, role: true } }, reconciledBy: { select: { email: true, role: true } }, replacementOf: { select: { id: true, status: true } }, replacements: { select: { id: true, status: true } } }, orderBy: { createdAt: "desc" }, take: 1000 });
+    res.json(isStaff ? rows : rows.map((row) => ({ ...row, batch: row.batch ? { ...row.batch, evidence: [] } : null })));
   } catch (e) { console.error(e); fail(res, 500, "Could not load payment records"); }
 });
 
-app.post("/api/payments/:id/evidence", auth, permission("PAYMENT_INITIATE"), paymentEvidenceUpload.single("evidence"), async (req, res) => {
+app.post("/api/payment-batches/:id/evidence", auth, paymentEvidenceUpload.single("evidence"), async (req, res) => {
   try {
     if (!req.file) return fail(res, 400, "Choose a PDF or image evidence file");
     if (!hasAllowedFileSignature(req.file)) { fs.unlink(req.file.path, () => {}); return fail(res, 400, "The uploaded file content does not match its declared PDF/image type."); }
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
-    if (!payment) return fail(res, 404, "Payment record not found");
-    if (payment.initiatedById !== req.user.id) return fail(res, 403, "Only the person who initiated this payment may upload its evidence");
-    if (![PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED].includes(payment.status)) return fail(res, 409, "Evidence can only be added while the payment awaits verification");
-    const evidence = await prisma.paymentEvidence.create({ data: { paymentId: payment.id, fileUrl: path.basename(req.file.path), fileName: req.file.originalname, mimeType: req.file.mimetype, uploadedById: req.user.id } });
-    const nextStatus = PaymentStatus.EVIDENCE_SUBMITTED;
-    await prisma.$transaction([
-      prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: nextStatus } }),
-      prisma.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "EVIDENCE_UPLOADED", fromStatus: payment.status, toStatus: nextStatus, details: { evidenceId: evidence.id, fileName: evidence.fileName } } }),
-    ]);
-    await audit(req, "PAYMENT_EVIDENCE_UPLOADED", "PAYMENT", payment.id, { evidenceId: evidence.id });
+    const batch = await prisma.paymentBatch.findUnique({ where: { id: num(req.params.id) }, include: { payments: { select: { initiatedById: true, status: true } } } });
+    if (!batch) { fs.unlink(req.file.path, () => {}); return fail(res, 404, "Payment batch not found"); }
+    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role) || batch.initiatedById !== req.user.id) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Only the batch initiator may upload shared employer evidence."); }
+    if (!batch.payments.length || batch.payments.some((payment) => [PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED, PaymentStatus.REVERSED].includes(payment.status))) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Shared batch evidence cannot be changed after a payment is confirmed, reconciled or reversed."); }
+    const evidence = await prisma.$transaction(async (tx) => {
+      await tx.paymentBatchEvidence.updateMany({ where: { batchId: batch.id, isCurrent: true }, data: { isCurrent: false } });
+      const created = await tx.paymentBatchEvidence.create({ data: { batchId: batch.id, fileUrl: path.basename(req.file.path), fileName: req.file.originalname, mimeType: req.file.mimetype, uploadedById: req.user.id } });
+      await tx.paymentRecord.updateMany({ where: { batchId: batch.id, status: PaymentStatus.VERIFIED }, data: { status: PaymentStatus.EVIDENCE_SUBMITTED, verifiedById: null, verifiedAt: null } });
+      await tx.paymentEvent.createMany({ data: batch.payments.map((payment) => ({ paymentId: payment.id, actorId: req.user.id, action: "BATCH_EMPLOYER_EVIDENCE_UPLOADED", fromStatus: payment.status, toStatus: payment.status === PaymentStatus.VERIFIED ? PaymentStatus.EVIDENCE_SUBMITTED : payment.status, details: { batchEvidenceId: created.id, fileName: created.fileName, previousVerificationInvalidated: payment.status === PaymentStatus.VERIFIED } })) });
+      return created;
+    });
+    await audit(req, "PAYMENT_BATCH_EVIDENCE_UPLOADED", "PAYMENT_BATCH", batch.id, { evidenceId: evidence.id, fileName: evidence.fileName });
     res.status(201).json({ ...evidence, fileUrl: undefined });
-  } catch (e) { console.error(e); fail(res, 400, "Could not upload payment evidence"); }
+  } catch (e) { console.error(e); if (req.file?.path) fs.unlink(req.file.path, () => {}); fail(res, 400, "Could not upload shared batch evidence"); }
+});
+
+app.get("/api/payment-batches/:id/evidence/:evidenceId/download", auth, async (req, res) => {
+  try {
+    const evidence = await prisma.paymentBatchEvidence.findFirst({ where: { id: num(req.params.evidenceId), batchId: num(req.params.id) }, include: { batch: { include: { payments: { include: { payrollRecord: true } } } } } });
+    if (!evidence) return fail(res, 404, "Batch evidence not found");
+    if (req.user.role === Role.EMPLOYEE) return fail(res, 403, "Shared batch documents are restricted to authorized payroll and review staff to protect other employees' banking information.");
+    const filePath = path.join(privatePaymentDir, path.basename(evidence.fileUrl));
+    if (!fs.existsSync(filePath)) return fail(res, 404, "Evidence file is unavailable");
+    res.download(filePath, evidence.fileName);
+  } catch { fail(res, 500, "Could not download batch evidence"); }
+});
+
+app.post("/api/payments/:id/evidence", auth, paymentEvidenceUpload.single("evidence"), async (req, res) => {
+  try {
+    if (!req.file) return fail(res, 400, "Choose a PDF or image evidence file");
+    if (!hasAllowedFileSignature(req.file)) { fs.unlink(req.file.path, () => {}); return fail(res, 400, "The uploaded file content does not match its declared PDF/image type."); }
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true, evidence: true } });
+    if (!payment) { fs.unlink(req.file.path, () => {}); return fail(res, 404, "Payment record not found"); }
+    const evidenceType = String(req.body.evidenceType || "EMPLOYER").toUpperCase();
+    if (evidenceType === "EMPLOYER") {
+      if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role) || payment.initiatedById !== req.user.id) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Only the payment initiator may upload employer payment evidence."); }
+      if (![PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED, PaymentStatus.VERIFIED].includes(payment.status)) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Employer evidence can only be updated before employee confirmation and final approval."); }
+    } else if (evidenceType === "EMPLOYEE_RECEIPT") {
+      if (req.user.role !== Role.EMPLOYEE || !req.user.employeeId || payment.payrollRecord.employeeId !== req.user.employeeId) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Only the employee receiving this payment may upload receipt evidence."); }
+      if (payment.status !== PaymentStatus.VERIFIED) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Receipt evidence can only be uploaded after employer evidence has been independently verified."); }
+    } else if (evidenceType === "RECONCILIATION") {
+      if (!await hasPermission(req.user.id, req.user.role, "PAYMENT_RECONCILE")) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Payment reconciliation permission is required."); }
+      if (![PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED].includes(payment.status)) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Reconciliation documents can be uploaded only after employee receipt confirmation."); }
+    } else { fs.unlink(req.file.path, () => {}); return fail(res, 400, "Unsupported evidence type."); }
+    const evidence = await prisma.$transaction(async (tx) => {
+      if (evidenceType === "EMPLOYER") {
+        const stateChange = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: { in: [PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED, PaymentStatus.VERIFIED] } }, data: { status: PaymentStatus.EVIDENCE_SUBMITTED, verifiedById: null, verifiedAt: null } });
+        if (stateChange.count !== 1) throw new Error("Payment was confirmed or changed while evidence was being uploaded. Refresh and try again.");
+        await tx.paymentEvidence.updateMany({ where: { paymentId: payment.id, evidenceType: "EMPLOYEE_RECEIPT", isCurrent: true }, data: { isCurrent: false } });
+      } else if (evidenceType === "EMPLOYEE_RECEIPT") {
+        const stillVerified = await tx.paymentRecord.findFirst({ where: { id: payment.id, status: PaymentStatus.VERIFIED }, select: { id: true } });
+        if (!stillVerified) throw new Error("Payment verification changed. Refresh and upload receipt evidence again after verification.");
+      }
+      await tx.paymentEvidence.updateMany({ where: { paymentId: payment.id, evidenceType, isCurrent: true }, data: { isCurrent: false } });
+      const created = await tx.paymentEvidence.create({ data: { paymentId: payment.id, fileUrl: path.basename(req.file.path), fileName: req.file.originalname, mimeType: req.file.mimetype, uploadedById: req.user.id, evidenceType, isCurrent: true } });
+      const nextStatus = evidenceType === "EMPLOYER" ? PaymentStatus.EVIDENCE_SUBMITTED : payment.status;
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: evidenceType === "EMPLOYER" ? "EMPLOYER_EVIDENCE_UPLOADED" : evidenceType === "EMPLOYEE_RECEIPT" ? "EMPLOYEE_RECEIPT_EVIDENCE_UPLOADED" : "RECONCILIATION_EVIDENCE_UPLOADED", fromStatus: payment.status, toStatus: nextStatus, details: { evidenceId: created.id, evidenceType, fileName: created.fileName, version: payment.evidence.filter((e) => e.evidenceType === evidenceType).length + 1, previousVerificationInvalidated: evidenceType === "EMPLOYER" && payment.status === PaymentStatus.VERIFIED } } });
+      return created;
+    }, { isolationLevel: "Serializable" });
+    await audit(req, evidenceType === "EMPLOYER" ? "PAYMENT_EVIDENCE_UPLOADED" : evidenceType === "EMPLOYEE_RECEIPT" ? "PAYMENT_RECEIPT_EVIDENCE_UPLOADED" : "PAYMENT_RECONCILIATION_EVIDENCE_UPLOADED", "PAYMENT", payment.id, { evidenceId: evidence.id, evidenceType });
+    res.status(201).json({ ...evidence, fileUrl: undefined });
+  } catch (e) { console.error(e); if (req.file?.path) fs.unlink(req.file.path, () => {}); fail(res, 400, "Could not upload payment evidence"); }
 });
 
 app.get("/api/payments/:id/evidence/:evidenceId/download", auth, async (req, res) => {
@@ -6055,27 +6982,39 @@ app.get("/api/payments/:id/evidence/:evidenceId/download", auth, async (req, res
     const staff = req.user.role !== Role.EMPLOYEE;
     const paymentAccess = await effectivePermissions(req.user.id, req.user.role);
     if (!staff && (!req.user.employeeId || evidence.payment.payrollRecord.employeeId !== req.user.employeeId)) return fail(res, 403, "You may only view evidence for your own payments");
-    if (staff && !["PAYMENT_VIEW", "PAYMENT_INITIATE", "PAYMENT_VERIFY", "PAYMENT_RECONCILE"].some((code) => paymentAccess.includes(code))) return fail(res, 403, "Payment evidence permission required");
+    if (staff && ![Role.ADMIN, Role.HR].includes(req.user.role) && !["PAYMENT_VIEW", "PAYMENT_INITIATE", "PAYMENT_VERIFY", "PAYMENT_RECONCILE"].some((code) => paymentAccess.includes(code))) return fail(res, 403, "Payment evidence permission required");
     const filePath = path.join(privatePaymentDir, path.basename(evidence.fileUrl));
     if (!fs.existsSync(filePath)) return fail(res, 404, "Evidence file is unavailable");
     res.download(filePath, evidence.fileName);
   } catch { fail(res, 500, "Could not download payment evidence"); }
 });
 
-app.post("/api/payments/:id/verify", auth, permission("PAYMENT_VERIFY"), async (req, res) => {
+app.post("/api/payments/:id/verify", auth, allow(Role.ADMIN, Role.HR), async (req, res) => {
   try {
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true, evidence: true, initiatedBy: { select: { id: true, role: true } } } });
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true, evidence: true, batch: { include: { evidence: { where: { isCurrent: true } } } }, initiatedBy: { select: { id: true, role: true } } } });
     if (!payment) return fail(res, 404, "Payment not found");
     if (payment.initiatedById === req.user.id) return fail(res, 403, "The person who initiated a payment cannot verify it");
-    if (!canVerifyPayment({ initiatedById: payment.initiatedById, initiatorRole: payment.initiatedBy?.role, verifierId: req.user.id, verifierRole: req.user.role })) {
-      const requiredRole = payment.initiatedBy?.role === Role.ADMIN ? Role.PAYROLL_MANAGER : payment.initiatedBy?.role === Role.PAYROLL_MANAGER ? Role.ADMIN : null;
-      return fail(res, 403, `A payment initiated by ${payment.initiatedBy?.role || "another role"} must be verified by ${requiredRole || "the designated independent role"}`);
-    }
+    if (!canVerifyPayment({ initiatedById: payment.initiatedById, initiatorRole: payment.initiatedBy?.role, verifierId: req.user.id, verifierRole: req.user.role })) return fail(res, 403, "The payment initiator cannot verify their own payment. An independent Admin or HR reviewer is required.");
+    if (![Role.ADMIN, Role.HR].includes(req.user.role)) return fail(res, 403, "Only Admin or HR may verify employer payment evidence.");
     if (![PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED].includes(payment.status)) return fail(res, 409, "This payment cannot be verified in its current state");
-    if (!payment.transactionRef && !payment.evidence.length) return fail(res, 400, "Add a bank transaction reference or supporting evidence before verification");
-    const updated = await prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: PaymentStatus.VERIFIED, verifiedById: req.user.id, verifiedAt: new Date(), events: { create: { actorId: req.user.id, action: "PAYMENT_VERIFIED", fromStatus: payment.status, toStatus: PaymentStatus.VERIFIED, details: { verificationNote: String(req.body.note || "").trim() || null } } } } });
+    const hasEmployerEvidence = payment.evidence.some((item) => item.evidenceType === "EMPLOYER" && item.isCurrent) || payment.batch?.evidence?.some((item) => item.isCurrent);
+    const hasStructuredCashRecord = payment.method === PaymentMethod.CASH && Boolean(payment.cashDisbursement);
+    if (!hasEmployerEvidence && !hasStructuredCashRecord) return fail(res, 400, "Upload individual/shared employer evidence or record the structured cash handover before independent verification.");
+    const verificationNote = String(req.body.note || "").trim();
+    const checklist = validatePaymentVerificationChecks(req.body.checks, verificationNote);
+    if (!checklist.ok) return fail(res, 400, checklist.message);
+    const checks = checklist.checks;
+    const updated = await prisma.$transaction(async (tx) => {
+      const currentEvidence = await tx.paymentEvidence.findFirst({ where: { paymentId: payment.id, evidenceType: "EMPLOYER", isCurrent: true }, select: { id: true } });
+      const currentBatchEvidence = payment.batchId ? await tx.paymentBatchEvidence.findFirst({ where: { batchId: payment.batchId, isCurrent: true }, select: { id: true } }) : null;
+      if (!currentEvidence && !currentBatchEvidence && !(payment.method === PaymentMethod.CASH && payment.cashDisbursement)) throw new Error("Current individual/shared employer evidence or structured cash handover is required before verification.");
+      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: payment.status, verifiedById: null }, data: { status: PaymentStatus.VERIFIED, verifiedById: req.user.id, verifiedAt: new Date(), verificationChecks: checks.length ? checks : undefined, verificationNote: verificationNote || null } });
+      if (changed.count !== 1) throw new Error("Another reviewer has already verified or changed this payment. Refresh the ledger.");
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "PAYMENT_VERIFIED", fromStatus: payment.status, toStatus: PaymentStatus.VERIFIED, details: { verificationNote: verificationNote || null, verificationChecks: checks, evidenceId: currentEvidence?.id || null, batchEvidenceId: currentBatchEvidence?.id || null } } });
+      return tx.paymentRecord.findUnique({ where: { id: payment.id } });
+    }, { isolationLevel: "Serializable" });
     await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
-    await notify(payment.payrollRecord.employeeId ? (await prisma.user.findUnique({ where: { employeeId: payment.payrollRecord.employeeId }, select: { id: true } }))?.id : null, "Salary payment verified", "Your salary payment has been verified. Please check your account and confirm receipt or report a problem.", "PAYMENT").catch(() => {});
+    await notify(payment.payrollRecord.employeeId ? (await prisma.user.findUnique({ where: { employeeId: payment.payrollRecord.employeeId }, select: { id: true } }))?.id : null, "Salary payment verified", "Your salary payment evidence has been verified. Upload your receipt evidence and confirm receipt, or report a problem if you did not receive it.", "PAYMENT").catch(() => {});
     await audit(req, "PAYMENT_VERIFIED", "PAYMENT", payment.id, { amount: String(payment.amount) });
     res.json(updated);
   } catch (e) { console.error(e); fail(res, 400, "Could not verify payment"); }
@@ -6083,17 +7022,25 @@ app.post("/api/payments/:id/verify", auth, permission("PAYMENT_VERIFY"), async (
 
 app.post("/api/payments/:id/confirm", auth, async (req, res) => {
   try {
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true, evidence: true } });
     if (!payment || !req.user.employeeId || payment.payrollRecord.employeeId !== req.user.employeeId) return fail(res, 404, "Payment not found for your account");
-    if (![PaymentStatus.VERIFIED, PaymentStatus.RECONCILED].includes(payment.status)) return fail(res, 409, "Only a verified payment can be confirmed");
-    const confirmedStatus = payment.status === PaymentStatus.RECONCILED ? PaymentStatus.RECONCILED : PaymentStatus.EMPLOYEE_CONFIRMED;
-    const updated = await prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: confirmedStatus, confirmedById: req.user.id, employeeConfirmedAt: new Date(), events: { create: { actorId: req.user.id, action: "EMPLOYEE_CONFIRMED_RECEIPT", fromStatus: payment.status, toStatus: confirmedStatus } } } });
+    if (payment.status !== PaymentStatus.VERIFIED) return fail(res, 409, "Only an independently verified payment can be confirmed");
+    if (!payment.evidence.some((item) => item.evidenceType === "EMPLOYEE_RECEIPT" && item.isCurrent && item.uploadedById === req.user.id)) return fail(res, 400, "Upload your receipt evidence before confirming payment receipt.");
+    const confirmedStatus = PaymentStatus.EMPLOYEE_CONFIRMED;
+    const updated = await prisma.$transaction(async (tx) => {
+      const currentReceipt = await tx.paymentEvidence.findFirst({ where: { paymentId: payment.id, evidenceType: "EMPLOYEE_RECEIPT", isCurrent: true, uploadedById: req.user.id }, select: { id: true } });
+      if (!currentReceipt) throw new Error("Your current receipt evidence is missing. Upload it again before confirming.");
+      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: PaymentStatus.VERIFIED, confirmedById: null }, data: { status: confirmedStatus, confirmedById: req.user.id, employeeConfirmedAt: new Date() } });
+      if (changed.count !== 1) throw new Error("This payment was already confirmed or changed. Refresh your payment history.");
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "EMPLOYEE_CONFIRMED_RECEIPT", fromStatus: payment.status, toStatus: confirmedStatus, details: { receiptEvidenceId: currentReceipt.id } } });
+      return tx.paymentRecord.findUnique({ where: { id: payment.id } });
+    }, { isolationLevel: "Serializable" });
     await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
-    const payrollUsers = await prisma.user.findMany({ where: { role: Role.PAYROLL_MANAGER, isActive: true }, select: { id: true } });
-    await Promise.all(payrollUsers.map((u) => notify(u.id, "Employee confirmed salary receipt", `Employee ${req.user.employeeId} confirmed receipt for payment #${payment.id}.`, "PAYMENT")));
+    const payrollUsers = await prisma.user.findMany({ where: { role: { in: [Role.PAYROLL_MANAGER, Role.ADMIN, Role.HR] }, isActive: true }, select: { id: true } });
+    await Promise.all(payrollUsers.map((u) => notify(u.id, "Payment fully approved", `Employee ${req.user.employeeId} confirmed receipt with evidence for payment #${payment.id}. The payment is now fully approved.`, "PAYMENT")));
     await audit(req, "EMPLOYEE_CONFIRMED_PAYMENT", "PAYMENT", payment.id, {});
     res.json(updated);
-  } catch { fail(res, 400, "Could not confirm payment"); }
+  } catch (error) { console.error("Employee payment confirmation failed:", error); fail(res, 400, error.message || "Could not confirm payment"); }
 });
 
 app.post("/api/payments/:id/dispute", auth, async (req, res) => {
@@ -6116,8 +7063,9 @@ app.post("/api/payments/:id/dispute", auth, async (req, res) => {
   } catch { fail(res, 400, "Could not submit payment dispute"); }
 });
 
-app.post("/api/payments/:id/reverse", auth, permission("PAYMENT_VERIFY"), async (req, res) => {
+app.post("/api/payments/:id/reverse", auth, async (req, res) => {
   try {
+    if (!canAuthorizePaymentReversal(req.user.role)) return fail(res, 403, "Only Admin may authorize a payment reversal.");
     const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
     if (!payment) return fail(res, 404, "Payment not found");
     if (payment.initiatedById === req.user.id) return fail(res, 403, "The payment initiator cannot approve its reversal");
@@ -6142,6 +7090,70 @@ app.post("/api/payments/:id/reverse", auth, permission("PAYMENT_VERIFY"), async 
   } catch (e) { console.error(e); fail(res, 409, e.message || "Could not reverse payment"); }
 });
 
+app.patch("/api/payments/:id/reference", auth, async (req, res) => {
+  try {
+    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only the payment initiator or Admin may update a transaction reference.");
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
+    if (!payment) return fail(res, 404, "Payment not found");
+    if (payment.initiatedById !== req.user.id && req.user.role !== Role.ADMIN) return fail(res, 403, "Only the original payment initiator or Admin may update this reference.");
+    if (!canEditPaymentReference(payment.status)) return fail(res, 409, "References are locked after employee confirmation, reconciliation, failure or reversal.");
+    const transactionRef = String(req.body.transactionRef || "").trim();
+    if (transactionRef.length > 120) return fail(res, 400, "Transaction reference must be 120 characters or fewer.");
+    const updated = await prisma.$transaction(async (tx) => {
+      const current = await tx.paymentRecord.findUnique({ where: { id: payment.id } });
+      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, transactionRef: current.transactionRef, status: payment.status }, data: { transactionRef: transactionRef || null } });
+      if (changed.count !== 1) throw new Error("Payment reference changed concurrently. Refresh and retry.");
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "PAYMENT_REFERENCE_UPDATED", details: { previousReference: current.transactionRef, newReference: transactionRef || null } } });
+      return tx.paymentRecord.findUnique({ where: { id: payment.id } });
+    });
+    await audit(req, "PAYMENT_REFERENCE_UPDATED", "PAYMENT", payment.id, { previousReference: payment.transactionRef, newReference: transactionRef || null });
+    res.json(updated);
+  } catch (e) { fail(res, 409, e.message || "Could not update payment reference"); }
+});
+
+app.post("/api/payments/:id/cash-disbursement", auth, async (req, res) => {
+  try {
+    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only the payment initiator or authorized Admin may record employer cash disbursement.");
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) } });
+    if (!payment || payment.method !== PaymentMethod.CASH) return fail(res, 404, "Cash payment not found");
+    if (payment.initiatedById !== req.user.id) return fail(res, 403, "Only the payment initiator may record cash disbursement.");
+    if (![PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED].includes(payment.status)) return fail(res, 409, "Cash disbursement details can only be recorded before verification.");
+    const { date, recipient, handedOverBy, witness, voucherReference } = req.body || {};
+    const amount = Number(req.body.amount);
+    const dateCheck = date ? parseStrictDate(date, "Cash handover date") : { valid: false };
+    if (!dateCheck.valid || !recipient?.trim?.() || !handedOverBy?.trim?.() || !Number.isFinite(amount) || amount <= 0 || Math.abs(amount - Number(payment.amount)) > 0.009) return fail(res, 400, "Provide a valid date, exact payment amount, recipient and person handing over cash.");
+    const details = { date: String(date), amount, recipient: String(recipient).trim(), handedOverBy: String(handedOverBy).trim(), witness: String(witness || "").trim() || null, voucherReference: String(voucherReference || "").trim() || null, employerDeclaredHandedOver: true };
+    const updated = await prisma.$transaction(async (tx) => {
+      const row = await tx.paymentRecord.update({ where: { id: payment.id }, data: { cashDisbursement: details } });
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "CASH_DISBURSEMENT_RECORDED", details } });
+      return row;
+    });
+    await audit(req, "CASH_DISBURSEMENT_RECORDED", "PAYMENT", payment.id, details);
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not record cash disbursement"); }
+});
+
+app.post("/api/payments/:id/cash-acknowledgment", auth, async (req, res) => {
+  try {
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
+    if (!payment || payment.method !== PaymentMethod.CASH || req.user.role !== Role.EMPLOYEE || !req.user.employeeId || payment.payrollRecord.employeeId !== req.user.employeeId) return fail(res, 404, "Cash payment not found for your account");
+    if (payment.status !== PaymentStatus.VERIFIED) return fail(res, 409, "Employer evidence must be independently verified before employee acknowledgment.");
+    const { receivedAt, amount, acknowledgment } = req.body || {};
+    const receivedAmount = Number(amount);
+    if (!receivedAt || !Number.isFinite(receivedAmount) || Math.abs(receivedAmount - Number(payment.amount)) > 0.009 || acknowledgment !== true) return fail(res, 400, "Confirm the exact amount and acknowledge that cash was physically received.");
+    const details = { receivedAt: String(receivedAt), amount: receivedAmount, acknowledgedByEmployeeId: req.user.employeeId, acknowledgment: true, employeeDeclaration: true };
+    const updated = await prisma.$transaction(async (tx) => {
+      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: PaymentStatus.VERIFIED, confirmedById: null }, data: { cashAcknowledgment: details, status: PaymentStatus.EMPLOYEE_CONFIRMED, confirmedById: req.user.id, employeeConfirmedAt: new Date() } });
+      if (changed.count !== 1) throw new Error("Payment was already acknowledged or changed.");
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "EMPLOYEE_CASH_ACKNOWLEDGED", fromStatus: PaymentStatus.VERIFIED, toStatus: PaymentStatus.EMPLOYEE_CONFIRMED, details } });
+      return tx.paymentRecord.findUnique({ where: { id: payment.id } });
+    }, { isolationLevel: "Serializable" });
+    await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
+    await audit(req, "EMPLOYEE_CASH_ACKNOWLEDGED", "PAYMENT", payment.id, details);
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not acknowledge cash receipt"); }
+});
+
 app.post("/api/payments/:id/reconcile", auth, permission("PAYMENT_RECONCILE"), async (req, res) => {
   try {
     const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
@@ -6149,10 +7161,10 @@ app.post("/api/payments/:id/reconcile", auth, permission("PAYMENT_RECONCILE"), a
     if (!canReconcilePayment(payment.status)) return fail(res, 409, "Employee receipt confirmation is required before bank reconciliation");
     const bankReference = String(req.body.bankReference || "").trim();
     if (!bankReference) return fail(res, 400, "A bank statement reference is required for reconciliation");
-    const duplicateReference = await prisma.paymentRecord.findFirst({ where: { id: { not: payment.id }, transactionRef: bankReference, status: { in: [PaymentStatus.VERIFIED, PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED] } }, select: { id: true } });
+    const duplicateReference = await prisma.paymentRecord.findFirst({ where: { id: { not: payment.id }, OR: [{ transactionRef: bankReference }, { reconciliationReference: bankReference }], status: { in: [PaymentStatus.VERIFIED, PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED] } }, select: { id: true } });
     if (duplicateReference) return fail(res, 409, "This bank statement reference is already attached to another settled payment");
     if (Number(payment.amount) <= 0) return fail(res, 409, "A non-positive payment cannot be reconciled");
-    const updated = await prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: PaymentStatus.RECONCILED, reconciledAt: new Date(), events: { create: { actorId: req.user.id, action: "PAYMENT_RECONCILED", fromStatus: payment.status, toStatus: PaymentStatus.RECONCILED, details: { bankReference } } } } });
+    const updated = await prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: PaymentStatus.RECONCILED, reconciledAt: new Date(), reconciledById: req.user.id, reconciliationReference: bankReference, events: { create: { actorId: req.user.id, action: "PAYMENT_RECONCILED", fromStatus: payment.status, toStatus: PaymentStatus.RECONCILED, details: { reconciliationReference: bankReference } } } } });
     await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
     await audit(req, "PAYMENT_RECONCILED", "PAYMENT", payment.id, { bankReference });
     res.json(updated);
@@ -6233,6 +7245,8 @@ app.get("/api/payslips/:id", auth, permission("PAYSLIP_VIEW"), async (req, res) 
               },
             },
             period: true,
+            adjustments: { where: { status: "APPROVED" }, orderBy: { approvedAt: "asc" } },
+            deductionLines: true,
           },
         },
       },
@@ -6313,8 +7327,10 @@ async function sendPayslipPdf(res, record, company) {
   });
   y += 95;
 
-  const earnings = [["Basic salary", record.basic], ["Allowances", record.allowances], ["Overtime", record.overtime], ["Adjustment (credit)", Math.max(0, Number(record.adjustment || 0))]];
-  const deductions = [["Unpaid leave", record.unpaidLeaveDeduction], ["Employee SSF", record.employeeSSF], ["Employee PF", record.employeePF], ["Tax", record.tax], ["Other deductions", record.otherDeductions], ["Adjustment (debit)", Math.max(0, -Number(record.adjustment || 0))]];
+  const postApprovalImpact = (record.adjustments || []).reduce((sum, item) => sum + Number(item.impactAmount || 0), 0);
+  const adjustedNetPayable = Math.max(0, Number(record.net) + postApprovalImpact);
+  const earnings = [["Basic salary", record.basic], ["Allowances", record.allowances], ["Overtime", record.overtime], ["Adjustment (credit)", Math.max(0, Number(record.adjustment || 0))], ["Post-approval adjustment (credit)", Math.max(0, postApprovalImpact)]];
+  const deductions = [["Unpaid leave", record.unpaidLeaveDeduction], ["Employee SSF", record.employeeSSF], ["Employee PF", record.employeePF], ["Tax", record.tax], ["Other deductions", record.otherDeductions], ["Adjustment (debit)", Math.max(0, -Number(record.adjustment || 0))], ["Post-approval adjustment (debit)", Math.max(0, -postApprovalImpact)]];
   const drawColumn = (x, width, title, rows, totalLabel, total, accent) => {
     doc.roundedRect(x, y, width, 25, 6).fill(accent ? "#eaf2ff" : "#f1f5f9");
     doc.fillColor(accent ? "#1d4ed8" : "#334155").font("Helvetica-Bold").fontSize(8).text(title, x + 10, y + 8);
@@ -6336,7 +7352,7 @@ async function sendPayslipPdf(res, record, company) {
   const netY = y + 218;
   doc.roundedRect(left, netY, right - left, 62, 9).fill("#10243e");
   doc.fillColor("#9cc5ff").font("Helvetica-Bold").fontSize(8).text("NET PAY", left + 16, netY + 13, { characterSpacing: 1 });
-  doc.fillColor("#ffffff").font("Helvetica-Bold").fontSize(22).text(fmt(record.net), left + 16, netY + 27, { width: right - left - 32, align: "right" });
+  doc.fillColor("#ffffff").font("Helvetica-Bold").fontSize(22).text(fmt(adjustedNetPayable), left + 16, netY + 27, { width: right - left - 32, align: "right" });
 
   const footerY = netY + 82;
   doc.moveTo(left, footerY).lineTo(right, footerY).strokeColor("#e2e8f0").stroke();
@@ -6365,7 +7381,7 @@ app.get("/api/payroll-statements/pdf", auth, permission("PAYSLIP_VIEW"), async (
         ...(employeeId ? { employeeId } : {}),
         period: { is: { status: { in: [PayrollStatus.PROCESSED, PayrollStatus.HR_APPROVED, PayrollStatus.ADMIN_APPROVED, PayrollStatus.PAID, PayrollStatus.LOCKED] } } },
       },
-      include: { employee: { include: { department: true, designation: true, branch: true } }, period: true, payments: { orderBy: { paymentDate: "asc" } }, contributions: { include: { deposits: true } } },
+      include: { employee: { include: { department: true, designation: true, branch: true } }, period: true, payments: { orderBy: { paymentDate: "asc" } }, contributions: { include: { deposits: true } }, adjustments: { where: { status: "APPROVED" }, orderBy: { approvedAt: "asc" } } },
       orderBy: [{ employeeId: "asc" }, { period: { year: "asc" } }, { period: { month: "asc" } }],
     });
     const selected = records.filter((r) => { const d = new Date(Date.UTC(r.period.year, r.period.month - 1, 1)); return d >= new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1)) && d <= new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), 1)); });
@@ -6385,7 +7401,7 @@ app.get("/api/payroll-statements/pdf", auth, permission("PAYSLIP_VIEW"), async (
     doc.fillColor("#64748b").font("Helvetica").fontSize(9).text(`Custom period: ${req.query.from} to ${req.query.to} · Display: recorded entries only`);
     doc.moveDown();
     const sections = {
-      salary: [ ["Basic salary", "basic"], ["Allowances", "allowances"], ["Overtime", "overtime"], ["Gross earnings", "gross"], ["Net salary", "net"] ],
+      salary: [ ["Basic salary", "basic"], ["Allowances", "allowances"], ["Overtime", "overtime"], ["Gross earnings", "gross"], ["Original net salary", "net"] ],
       tax: [["Income tax withheld", "tax"]],
       ssf: [["Employee SSF", "employeeSSF"], ["Employer SSF", "employerSSF"]],
       pf: [["Employee PF / EPF", "employeePF"], ["Employer PF / EPF", "employerPF"]],
@@ -6411,6 +7427,14 @@ app.get("/api/payroll-statements/pdf", auth, permission("PAYSLIP_VIEW"), async (
           doc.fillColor("#334155").font("Helvetica").fontSize(8).text(label, 54, doc.y, { continued: true, width: 330 });
           doc.fillColor("#0f172a").font("Helvetica-Bold").text(fmt(record[field]), { align: "right" });
         }
+      }
+      const postApprovalImpact = (record.adjustments || []).reduce((sum, item) => sum + Number(item.impactAmount || 0), 0);
+      if (postApprovalImpact !== 0 && requested.includes("other")) {
+        doc.fillColor("#334155").font("Helvetica").fontSize(8).text("Approved post-approval adjustments (net impact)", 54, doc.y, { continued: true, width: 330 });
+        doc.fillColor("#0f172a").font("Helvetica-Bold").text(fmt(postApprovalImpact), { align: "right" });
+      }
+      if (requested.includes("salary")) {
+        doc.fillColor("#0f172a").font("Helvetica-Bold").fontSize(9).text(`Adjusted net payable: ${fmt(Math.max(0, Number(record.net) + postApprovalImpact))}`);
       }
       if (requested.includes("ssf") || requested.includes("pf") || requested.includes("other")) {
         const contributionRows = (record.contributions || []).filter((c) => (c.scheme === "SSF" && requested.includes("ssf")) || (c.scheme === "EPF" && requested.includes("pf")) || (c.scheme === "OTHER" && requested.includes("other")));
@@ -6443,7 +7467,7 @@ app.get("/api/payroll-statements/pdf", auth, permission("PAYSLIP_VIEW"), async (
 
 app.get("/api/payslips/:id/pdf", auth, permission("PAYSLIP_VIEW"), async (req, res) => {
   try {
-    const p = await prisma.payslip.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: { include: { employee: { include: { department: true, designation: true, branch: true } }, period: true } } } });
+    const p = await prisma.payslip.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: { include: { employee: { include: { department: true, designation: true, branch: true } }, period: true, adjustments: { where: { status: "APPROVED" } }, deductionLines: true } } } });
     if (!p) return fail(res, 404, "Payslip not found");
     const record = p.payrollRecord;
     if (req.user.role === Role.EMPLOYEE && !isEmployee(req, record.employeeId)) return fail(res, 403, "Own payslip only");
@@ -6457,7 +7481,7 @@ app.get("/api/payslips/:id/pdf", auth, permission("PAYSLIP_VIEW"), async (req, r
 
 app.get("/api/payroll-records/:id/pdf", auth, permission("PAYSLIP_VIEW"), async (req, res) => {
   try {
-    const record = await prisma.payrollRecord.findUnique({ where: { id: num(req.params.id) }, include: { employee: { include: { department: true, designation: true, branch: true } }, period: true } });
+    const record = await prisma.payrollRecord.findUnique({ where: { id: num(req.params.id) }, include: { employee: { include: { department: true, designation: true, branch: true } }, period: true, adjustments: { where: { status: "APPROVED" } }, deductionLines: true } });
     if (!record) return fail(res, 404, "Payroll record not found");
     if (req.user.role === Role.EMPLOYEE && !isEmployee(req, record.employeeId)) return fail(res, 403, "Own payslip only");
     const company = await prisma.companyProfile.findUnique({ where: { id: 1 } });
@@ -6469,7 +7493,7 @@ app.get("/api/payroll-records/:id/pdf", auth, permission("PAYSLIP_VIEW"), async 
 });
 
 /* =========================================================
-   CONTRIBUTION LEDGER AND COMPLIANCE RATE MONITOR
+   STATUTORY CONTRIBUTION LEDGER
 ========================================================= */
 app.get("/api/payroll-contributions", auth, anyPermission("PAYSLIP_VIEW", "PAYROLL_CONFIG_VIEW"), async (req, res) => {
   try {
@@ -6532,25 +7556,72 @@ app.post("/api/contribution-deposits/:id/confirm", auth, permission("CONTRIBUTIO
   } catch (e) { fail(res, 400, e.message || "Could not confirm deposit"); }
 });
 
+app.delete("/api/statutory/enrollments/:id", auth, permission("SCHEME_ASSIGNMENTS_MANAGE"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.statutoryEnrollment.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Statutory assignment not found");
+    if (row.reviewStatus !== "REJECTED" || row.status !== StatutoryEnrollmentStatus.PENDING) {
+      return fail(res, 409, "Only rejected, unverified statutory assignment requests can be deleted. Approved, active, pending-review and returned records must follow their controlled workflows.");
+    }
+    const reason = String(req.body?.reason || "").trim();
+    if (reason.length < 5) return fail(res, 400, "Provide a deletion reason of at least five characters.");
+    await audit(req, "STATUTORY_ENROLLMENT_REJECTED_REQUEST_DELETED", "STATUTORY_ENROLLMENT", id, {
+      employeeId: row.employeeId, scheme: row.scheme, reviewStatus: row.reviewStatus, reason, originalRecord: row,
+    });
+    await writeStatutoryAudit({ action: "ENROLLMENT_REJECTED_REQUEST_DELETED", scheme: row.scheme, enrollmentId: id, employeeId: row.employeeId, performedById: req.user.id, oldValues: row, newValues: null, reason, req });
+    await prisma.statutoryEnrollment.delete({ where: { id } });
+    return res.json({ success: true, id, message: "Rejected statutory assignment request deleted. Deletion audit retained." });
+  } catch (e) { fail(res, 400, e.message || "Could not delete rejected statutory assignment"); }
+});
+
+app.post("/api/statutory/enrollments/:id/return", auth, permission("SCHEME_ASSIGNMENTS_REVIEW"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.statutoryEnrollment.findUnique({ where: { id }, include: { employee: { select: { firstName: true, lastName: true, employeeCode: true } } } });
+    if (!row) return fail(res, 404, "Statutory enrollment not found");
+    if (row.status !== StatutoryEnrollmentStatus.PENDING || row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted pending assignments can be returned");
+    if (isMakerCheckerConflict(req.user.id, [row.recordedById, row.lastEditedById])) return fail(res, 403, "Maker-checker control: the proposer or last editor cannot return this assignment.");
+    const returnNotes = String(req.body.returnNotes || "").trim();
+    if (returnNotes.length < 5) return fail(res, 400, "Provide correction comments of at least five characters");
+    const updated = await prisma.statutoryEnrollment.update({ where: { id }, data: { reviewStatus: "RETURNED", returnedAt: new Date(), returnedById: req.user.id, returnNotes } });
+    await audit(req, "STATUTORY_ENROLLMENT_RETURNED", "STATUTORY_ENROLLMENT", id, { returnNotes, proposerId: row.recordedById });
+    await writeStatutoryAudit({ action: "ENROLLMENT_RETURNED", scheme: row.scheme, enrollmentId: id, employeeId: row.employeeId, performedById: req.user.id, oldValues: row, newValues: updated, reason: returnNotes, req });
+    await notify(row.recordedById, "Statutory scheme assignment returned", `${row.employee.employeeCode} ${row.employee.firstName} ${row.employee.lastName}: ${returnNotes}`, "SCHEME_ASSIGNMENT_RETURNED");
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not return statutory assignment"); }
+});
+
 app.post("/api/statutory/enrollments/:id/review", auth, permission("SCHEME_ASSIGNMENTS_REVIEW"), async (req, res) => {
   try {
     const id = num(req.params.id);
     const row = await prisma.statutoryEnrollment.findUnique({ where: { id } });
     if (!row) return fail(res, 404, "Statutory enrollment not found");
-    if (row.status !== StatutoryEnrollmentStatus.PENDING) return fail(res, 409, "Only pending assignments can be reviewed");
+    if (row.status !== StatutoryEnrollmentStatus.PENDING || row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted pending assignments can be reviewed");
     if (isMakerCheckerConflict(req.user.id, [row.recordedById, row.lastEditedById])) return fail(res, 403, "Maker-checker control: the person who created or last edited this assignment cannot verify it.");
     const status = String(req.body.status || "").toUpperCase();
-    if (![StatutoryEnrollmentStatus.APPLICABLE, StatutoryEnrollmentStatus.NOT_APPLICABLE, StatutoryEnrollmentStatus.EXEMPT].includes(status)) return fail(res, 400, "Choose Applicable, Not applicable or Exempt");
     const reason = String(req.body.reason || "").trim();
+    if (status === "REJECT" || status === "REJECTED") {
+      if (reason.length < 5) return fail(res, 400, "A rejection reason of at least five characters is required");
+      const updated = await prisma.statutoryEnrollment.update({ where: { id }, data: { reviewStatus: "REJECTED", returnNotes: reason, returnedAt: new Date(), returnedById: req.user.id, verifiedById: null, verifiedAt: null } });
+      await audit(req, "STATUTORY_ENROLLMENT_REJECTED", "STATUTORY_ENROLLMENT", id, { reason, proposerId: row.recordedById });
+      await writeStatutoryAudit({ action: "ENROLLMENT_REJECTED", scheme: row.scheme, enrollmentId: id, employeeId: row.employeeId, performedById: req.user.id, oldValues: row, newValues: updated, reason, req });
+      await notify(row.recordedById, "Statutory scheme assignment rejected", `Your ${row.scheme} assignment was rejected: ${reason}`, "SCHEME_ASSIGNMENT_REJECTED");
+      return res.json(updated);
+    }
+    if (![StatutoryEnrollmentStatus.APPLICABLE, StatutoryEnrollmentStatus.NOT_APPLICABLE, StatutoryEnrollmentStatus.EXEMPT, StatutoryEnrollmentStatus.SUSPENDED].includes(status)) return fail(res, 400, "Choose Applicable, Not applicable, Exempt or Suspended");
     if (reason.length < 5) return fail(res, 400, "A review reason of at least five characters is required");
     if (status === StatutoryEnrollmentStatus.APPLICABLE) {
       const otherScheme = row.scheme === StatutoryScheme.SSF ? StatutoryScheme.EPF : StatutoryScheme.SSF;
-      const overlap = await prisma.statutoryEnrollment.findFirst({ where: { id: { not: id }, employeeId: row.employeeId, scheme: otherScheme, status: { in: [StatutoryEnrollmentStatus.PENDING, StatutoryEnrollmentStatus.APPLICABLE] }, effectiveFrom: { lt: row.effectiveTo || new Date("9999-12-31T00:00:00.000Z") }, OR: [{ effectiveTo: null }, { effectiveTo: { gt: row.effectiveFrom } }] } });
+      const overlap = await prisma.statutoryEnrollment.findFirst({
+        where: buildStatutoryOverlapWhere({ employeeId: row.employeeId, scheme: otherScheme, effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo, excludeId: id }),
+      });
       if (overlap) return fail(res, 409, `This employee already has an overlapping ${otherScheme} assignment.`);
     }
-    const updated = await prisma.statutoryEnrollment.update({ where: { id }, data: { status, reason, verifiedById: req.user.id, verifiedAt: new Date() } });
+    const updated = await prisma.statutoryEnrollment.update({ where: { id }, data: { status, reason, verifiedById: req.user.id, verifiedAt: new Date(), reviewStatus: "VERIFIED" } });
     await audit(req, "STATUTORY_ENROLLMENT_INDEPENDENTLY_REVIEWED", "STATUTORY_ENROLLMENT", id, { status, reason, recordedById: row.recordedById });
     await writeStatutoryAudit({ action: "ENROLLMENT_REVIEWED", scheme: row.scheme, enrollmentId: id, employeeId: row.employeeId, performedById: req.user.id, oldValues: row, newValues: updated, reason, req });
+    await notify(row.recordedById, "Statutory scheme assignment reviewed", `Your ${row.scheme} assignment was reviewed and marked ${status}. ${reason}`, "SCHEME_ASSIGNMENT_REVIEWED");
     res.json(updated);
   } catch (e) { fail(res, 400, e.message || "Could not review statutory enrollment"); }
 });
@@ -6591,7 +7662,8 @@ app.patch("/api/other-employer-contribution-rules/:id", auth, permission("EMPLOY
     const id = num(req.params.id);
     const current = await prisma.otherEmployerContributionRule.findUnique({ where: { id } });
     if (!current) return fail(res, 404, "Rule not found");
-    if (current.isVerified || current.isActive) return fail(res, 409, "Verified rules are immutable. Create a new version instead.");
+    if (current.isVerified || current.isActive || !["DRAFT", "RETURNED"].includes(current.reviewStatus)) return fail(res, 409, "Only draft or returned rules can be edited. Create a new version instead.");
+    if (current.createdById && Number(current.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original proposer can edit this rule.");
     const calculation = String(req.body.calculation || current.calculation).toUpperCase();
     const baseType = String(req.body.baseType || current.baseType).toUpperCase();
     if (!["PERCENTAGE", "FIXED_MONTHLY"].includes(calculation) || !["BASIC", "ALLOWANCES", "GROSS"].includes(baseType)) return fail(res, 400, "Invalid calculation type or eligible base");
@@ -6609,10 +7681,42 @@ app.patch("/api/other-employer-contribution-rules/:id", auth, permission("EMPLOY
     if (sourceUrl && !/^https:\/\//i.test(sourceUrl)) return fail(res, 400, "Source URL must use HTTPS.");
     if (!sourceUrl && !sourceReference) return fail(res, 400, "Provide an official URL or internal policy reference.");
     if (calculation === "FIXED_MONTHLY" && (!Number.isFinite(fixedAmount) || fixedAmount <= 0 || fixedAmount > 999999999999)) return fail(res, 400, "Fixed monthly amount must be positive and within the supported limit.");
-    const updated = await prisma.otherEmployerContributionRule.update({ where: { id }, data: { name: String(req.body.name || current.name).trim(), calculation, baseType, rate, fixedAmount, effectiveFrom, effectiveTo, authority: String(req.body.authority || current.authority).trim(), sourceUrl: sourceUrl || null, sourceReference: sourceReference || null, lastEditedById: req.user.id } });
+    const updated = await prisma.otherEmployerContributionRule.update({ where: { id }, data: { name: String(req.body.name || current.name).trim(), calculation, baseType, rate, fixedAmount, effectiveFrom, effectiveTo, authority: String(req.body.authority || current.authority).trim(), sourceUrl: sourceUrl || null, sourceReference: sourceReference || null, createdById: current.createdById || req.user.id, lastEditedById: req.user.id, reviewStatus: "DRAFT", returnNotes: null, returnedAt: null, returnedById: null } });
     await audit(req, "OTHER_EMPLOYER_CONTRIBUTION_RULE_DRAFT_UPDATED", "OTHER_EMPLOYER_CONTRIBUTION_RULE", id, { version: updated.version });
     res.json(updated);
   } catch (e) { fail(res, 400, e.message || "Could not update employer contribution rule"); }
+});
+
+app.post("/api/other-employer-contribution-rules/:id/submit", auth, permission("EMPLOYER_CONTRIBUTIONS_MANAGE"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.otherEmployerContributionRule.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Rule not found");
+    if (!["DRAFT", "RETURNED"].includes(row.reviewStatus) || row.isVerified) return fail(res, 409, "Only draft or returned employer contribution rules can be submitted");
+    if (row.createdById && Number(row.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original proposer can submit this rule");
+    if (!row.authority || (!row.sourceUrl && !row.sourceReference)) return fail(res, 400, "An authority and official URL or internal policy reference are required");
+    const updated = await prisma.otherEmployerContributionRule.update({ where: { id }, data: { reviewStatus: "PENDING_REVIEW", submittedAt: new Date(), returnNotes: null, returnedAt: null, returnedById: null } });
+    await audit(req, "OTHER_EMPLOYER_CONTRIBUTION_RULE_SUBMITTED", "OTHER_EMPLOYER_CONTRIBUTION_RULE", id, { version: row.version });
+    const reviewers = await prisma.user.findMany({ where: { isActive: true, role: { in: [Role.ADMIN, Role.PAYROLL_MANAGER] } }, select: { id: true, role: true } });
+    await Promise.all(reviewers.filter((u) => u.id !== req.user.id).map(async (u) => { if (u.role === Role.ADMIN || await hasPermission(u.id, u.role, "EMPLOYER_CONTRIBUTIONS_REVIEW")) await notify(u.id, "Employer contribution rule awaiting review", `${row.name} version ${row.version} was submitted for review.`, "EMPLOYER_CONTRIBUTION_REVIEW"); }));
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not submit employer contribution rule"); }
+});
+
+app.post("/api/other-employer-contribution-rules/:id/return", auth, permission("EMPLOYER_CONTRIBUTIONS_REVIEW"), async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.otherEmployerContributionRule.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Rule not found");
+    if (row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted rules can be returned");
+    if (isMakerCheckerConflict(req.user.id, [row.createdById, row.lastEditedById])) return fail(res, 403, "Maker-checker control: the proposer or last editor cannot review this rule.");
+    const returnNotes = String(req.body.returnNotes || "").trim();
+    if (returnNotes.length < 5) return fail(res, 400, "Provide correction comments of at least five characters");
+    const updated = await prisma.otherEmployerContributionRule.update({ where: { id }, data: { reviewStatus: "RETURNED", returnedAt: new Date(), returnedById: req.user.id, returnNotes, isActive: false, isVerified: false, verifiedById: null } });
+    await audit(req, "OTHER_EMPLOYER_CONTRIBUTION_RULE_RETURNED", "OTHER_EMPLOYER_CONTRIBUTION_RULE", id, { returnNotes, proposerId: row.createdById });
+    await notify(row.createdById, "Employer contribution rule returned", `${row.name} was returned for correction: ${returnNotes}`, "EMPLOYER_CONTRIBUTION_RETURNED");
+    res.json(updated);
+  } catch (e) { fail(res, 400, e.message || "Could not return employer contribution rule"); }
 });
 
 app.post("/api/other-employer-contribution-rules/:id/verify", auth, permission("EMPLOYER_CONTRIBUTIONS_REVIEW"), async (req, res) => {
@@ -6620,129 +7724,63 @@ app.post("/api/other-employer-contribution-rules/:id/verify", auth, permission("
     const id = num(req.params.id);
     const row = await prisma.otherEmployerContributionRule.findUnique({ where: { id } });
     if (!row) return fail(res, 404, "Rule not found");
-    if (req.body.isVerified === true && isMakerCheckerConflict(req.user.id, [row.createdById, row.lastEditedById])) return fail(res, 403, "Maker-checker control: the person who created or last edited this rule cannot verify or activate it.");
-    if (req.body.isVerified === true && (!row.authority || (!row.sourceUrl && !row.sourceReference))) return fail(res, 400, "An authority and official URL or internal policy reference are required before verification");
-    const isVerified = req.body.isVerified === true;
+    if (row.reviewStatus !== "PENDING_REVIEW") return fail(res, 409, "Only submitted rules awaiting review can be verified");
+    if (isMakerCheckerConflict(req.user.id, [row.createdById, row.lastEditedById])) return fail(res, 403, "Maker-checker control: the proposer or last editor cannot verify this rule.");
+    if (!req.body.confirmed) return fail(res, 400, "Reviewer confirmation is required after checking the source or policy reference");
+    if (!row.authority || (!row.sourceUrl && !row.sourceReference)) return fail(res, 400, "An authority and official URL or internal policy reference are required before verification");
+    const activate = req.body.activate === true;
     const updated = await prisma.$transaction(async (tx) => {
-      if (isVerified) await tx.otherEmployerContributionRule.updateMany({ where: { name: row.name, isActive: true }, data: { isActive: false, effectiveTo: row.effectiveFrom } });
-      return tx.otherEmployerContributionRule.update({ where: { id }, data: { isVerified, isActive: isVerified && req.body.activate === true, verifiedById: isVerified ? req.user.id : null } });
+      if (activate) await tx.otherEmployerContributionRule.updateMany({ where: { name: row.name, isActive: true }, data: { isActive: false, effectiveTo: row.effectiveFrom } });
+      return tx.otherEmployerContributionRule.update({ where: { id }, data: { isVerified: true, isActive: activate, verifiedById: req.user.id, reviewStatus: "VERIFIED" } });
     });
-    await audit(req, "OTHER_EMPLOYER_CONTRIBUTION_RULE_REVIEWED", "OTHER_EMPLOYER_CONTRIBUTION_RULE", id, { isVerified, isActive: updated.isActive });
+    await audit(req, "OTHER_EMPLOYER_CONTRIBUTION_RULE_VERIFIED", "OTHER_EMPLOYER_CONTRIBUTION_RULE", id, { isActive: updated.isActive });
+    await notify(row.createdById, "Employer contribution rule verified", `${row.name} was independently verified${activate ? " and activated" : ""}.`, "EMPLOYER_CONTRIBUTION_VERIFIED");
     res.json(updated);
-  } catch (e) { fail(res, 400, e.message || "Could not review rule"); }
+  } catch (e) { fail(res, 400, e.message || "Could not verify rule"); }
 });
 
-const COMPLIANCE_SOURCE_DEFAULTS = [
-  { name: "IRD — Tax rates and incentives", category: "INCOME_TAX", url: "https://ird.gov.np/category/taxrateincentives/" },
-  { name: "IRD — Finance Acts", category: "INCOME_TAX", url: "https://ird.gov.np/category/financeact/" },
-  { name: "IRD — Income Tax Acts", category: "INCOME_TAX", url: "https://ird.gov.np/category/incometaxact/" },
-  { name: "Social Security Fund — Acts and regulations", category: "SSF", url: "https://ssf.gov.np/list/act_regulation" },
-  { name: "Social Security Fund — Contribution notice", category: "SSF", url: "https://ssf.gov.np/list/Information/notice-regarding-contribution-in-ssf" },
-  { name: "Social Security Fund — Rate notice", category: "SSF", url: "https://ssf.gov.np/list/Information/rate-list-20810413" },
-  { name: "Employees Provident Fund — Regular contribution", category: "EPF", url: "https://epf.org.np/service/regular-contribution/" },
-  { name: "Employees Provident Fund — Acts and rules", category: "EPF", url: "https://epf.org.np/publication-category/acts-and-rules/" },
-];
-
-async function bootstrapComplianceSources() {
-  await prisma.complianceRateSource.updateMany({ where: { url: { in: ["https://ird.gov.np/", "https://ssf.gov.np/", "https://epf.org.np/"] } }, data: { isActive: false } });
-  const rows = [];
-  for (const item of COMPLIANCE_SOURCE_DEFAULTS) rows.push(await prisma.complianceRateSource.upsert({ where: { url: item.url }, update: { name: item.name, category: item.category, isActive: true }, create: item }));
-  return rows;
-}
-
-function normalizeOfficialComplianceContent(body) {
-  return String(body || "")
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|svg|header|footer|nav)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<input\b[^>]*type=["']?hidden["']?[^>]*>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;|&#160;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function checkOfficialComplianceSource(source) {
-  try {
-    const response = await fetch(source.url, { signal: AbortSignal.timeout(12000), headers: { "User-Agent": "PayrollPro-ComplianceMonitor/1.0" } });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const finalHost = new URL(response.url || source.url).hostname;
-    if (!["ird.gov.np", "www.ird.gov.np", "ssf.gov.np", "www.ssf.gov.np", "epf.org.np", "www.epf.org.np"].includes(finalHost)) throw new Error("Official source redirected outside the approved government domains");
-    const body = (await response.text()).slice(0, 2_000_000);
-    const normalizedText = normalizeOfficialComplianceContent(body);
-    const contentHash = crypto.createHash("sha256").update(normalizedText).digest("hex");
-    const changed = Boolean(source.lastContentHash && source.lastContentHash !== contentHash);
-    await prisma.complianceRateSource.update({ where: { id: source.id }, data: { lastContentHash: contentHash, lastCheckedAt: new Date(), ...(changed ? { lastChangedAt: new Date() } : {}) } });
-    let suggestionCreated = false;
-    if (changed) {
-      const existingOpenSuggestion = await prisma.complianceRateSuggestion.findFirst({ where: { sourceId: source.id, status: "REVIEW_REQUIRED" }, orderBy: { detectedAt: "desc" }, select: { id: true } });
-      if (existingOpenSuggestion) {
-        await prisma.complianceRateSuggestion.update({ where: { id: existingOpenSuggestion.id }, data: { contentHash, extractedText: normalizedText.slice(0, 12000), lastDetectedAt: new Date() } });
-      } else {
-        const now = new Date();
-        await prisma.complianceRateSuggestion.create({ data: { sourceId: source.id, title: `Official publication changed: ${source.name}`, sourceUrl: source.url, contentHash, extractedText: normalizedText.slice(0, 12000), detectedAt: now, lastDetectedAt: now, status: "REVIEW_REQUIRED" } });
-        suggestionCreated = true;
-      }
-    }
-    return { sourceId: source.id, checked: true, changed, suggestionCreated };
-  } catch (error) {
-    await prisma.complianceRateSource.update({ where: { id: source.id }, data: { lastCheckedAt: new Date() } }).catch(() => {});
-    return { sourceId: source.id, checked: false, error: error.message };
-  }
-}
-
-app.get("/api/compliance/rate-sources", auth, permission("PAYROLL_CONFIG_VIEW"), async (_req, res) => {
-  try { res.json(await prisma.complianceRateSource.findMany({ include: { suggestions: { orderBy: { detectedAt: "desc" }, take: 5 } }, orderBy: { name: "asc" } })); }
-  catch (e) { fail(res, 500, "Could not load official rate sources"); }
+app.post("/api/other-employer-contribution-rules/:id/retire", auth, permission("EMPLOYER_CONTRIBUTIONS_MANAGE"), async (_req, res) => {
+  fail(res, 409, "Verified employer contribution rules must be retired through Configuration Changes for independent approval.");
 });
 
-app.post("/api/compliance/rate-sources", auth, permission("COMPLIANCE_SUGGESTIONS_REVIEW"), async (req, res) => {
-  try {
-    const url = new URL(String(req.body.url || ""));
-    const allowedHosts = ["ird.gov.np", "www.ird.gov.np", "ssf.gov.np", "www.ssf.gov.np", "epf.org.np", "www.epf.org.np"];
-    if (url.protocol !== "https:" || !allowedHosts.includes(url.hostname)) return fail(res, 400, "Only official IRD, SSF or EPF HTTPS sources are accepted");
-    const row = await prisma.complianceRateSource.create({ data: { name: String(req.body.name || url.hostname).trim(), category: String(req.body.category || "STATUTORY").toUpperCase(), url: url.toString() } });
-    res.status(201).json(row);
-  } catch (e) { fail(res, 400, e.message || "Could not add official source"); }
-});
-
-app.post("/api/compliance/rate-sources/bootstrap", auth, permission("COMPLIANCE_SUGGESTIONS_REVIEW"), async (_req, res) => {
-  const rows = await bootstrapComplianceSources();
-  res.json({ sources: rows, message: "Official publication monitoring enabled. Run refresh to detect content changes." });
-});
-
-app.post("/api/compliance/rate-sources/refresh", auth, permission("COMPLIANCE_SUGGESTIONS_REVIEW"), async (_req, res) => {
-  const sources = await prisma.complianceRateSource.findMany({ where: { isActive: true } });
-  const results = [];
-  for (const source of sources) results.push(await checkOfficialComplianceSource(source));
-  res.json({ checked: results.length, results, note: "Content changes create review suggestions; numerical rates are never extracted or activated automatically." });
-});
-
-app.get("/api/compliance/rate-suggestions", auth, permission("PAYROLL_CONFIG_VIEW"), async (_req, res) => {
-  try { res.json(await prisma.complianceRateSuggestion.findMany({ where: { status: { not: "DUPLICATE_SUPERSEDED" } }, include: { source: true }, orderBy: { detectedAt: "desc" } })); }
-  catch (e) { fail(res, 500, "Could not load rate suggestions"); }
-});
-
-app.post("/api/compliance/rate-suggestions/:id/review", auth, permission("COMPLIANCE_SUGGESTIONS_REVIEW"), async (req, res) => {
+app.delete("/api/other-employer-contribution-rules/:id", auth, permission("EMPLOYER_CONTRIBUTIONS_MANAGE"), async (req, res) => {
   try {
     const id = num(req.params.id);
-    const row = await prisma.complianceRateSuggestion.findUnique({ where: { id } });
-    if (!row) return fail(res, 404, "Compliance suggestion not found");
-    const reviewNotes = String(req.body.reviewNotes || "").trim();
-    const status = String(req.body.status || "REVIEWED").toUpperCase();
-    if (!["REVIEWED", "NO_RATE_CHANGE", "DRAFT_CREATED"].includes(status)) return fail(res, 400, "Invalid review status");
-    if (reviewNotes.length < 5) return fail(res, 400, "Add review notes of at least five characters");
-    const updated = await prisma.complianceRateSuggestion.update({ where: { id }, data: { status, reviewNotes, reviewedById: req.user.id, reviewedAt: new Date() } });
-    await audit(req, "COMPLIANCE_RATE_SUGGESTION_REVIEWED", "COMPLIANCE_RATE_SUGGESTION", id, { status, reviewNotes });
-    res.json(updated);
-  } catch (e) { fail(res, 400, e.message || "Could not review compliance suggestion"); }
+    const row = await prisma.otherEmployerContributionRule.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Employer contribution rule not found");
+    if (row.isVerified || row.isActive || !["DRAFT", "RETURNED"].includes(row.reviewStatus)) return fail(res, 409, "Only unused, unverified inactive drafts or returned rules can be deleted. Retire verified rules instead.");
+    if (row.createdById && Number(row.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original proposer can delete this draft.");
+    await prisma.otherEmployerContributionRule.delete({ where: { id } });
+    await audit(req, "OTHER_EMPLOYER_CONTRIBUTION_RULE_DRAFT_DELETED", "OTHER_EMPLOYER_CONTRIBUTION_RULE", id, { name: row.name, version: row.version });
+    res.json({ success: true, id });
+  } catch (e) { fail(res, 400, e.message || "Could not delete employer contribution draft"); }
 });
 
 /* =========================================================
    TAX
 ========================================================= */
+
+app.get("/api/tax-fiscal-years", auth, permission("PAYROLL_CONFIG_VIEW"), async (_req, res) => {
+  try {
+    const company = await prisma.companyProfile.findFirst();
+    if (!company) return fail(res, 404, "Organization fiscal-year settings are not configured.");
+    const startMonth = Number(company.taxYearStartMonth || 7);
+    const now = new Date();
+    const startYear = now.getMonth() + 1 >= startMonth ? now.getFullYear() : now.getFullYear() - 1;
+    const years = Array.from({ length: 7 }, (_, index) => startYear - 3 + index).map((year) => ({ value: getFiscalYearLabel(year, company.currency || "NPR"), startYear: year, startMonth }));
+    res.json({ current: getFiscalYearLabel(startYear, company.currency || "NPR"), startMonth, years });
+  } catch (e) { fail(res, 500, e.message || "Could not load organization fiscal years"); }
+});
+
+app.get("/api/tax-categories", auth, async (req, res) => {
+  try {
+    const taxYear = String(req.query.taxYear || "").trim();
+    if (!/^20\d{2}\/\d{2}$/.test(taxYear)) return fail(res, 400, "Provide a valid fiscal year.");
+    const rows = await prisma.taxBracket.findMany({ where: { fiscalYear: taxYear, isActive: true, isVerified: true }, select: { taxCategory: true, label: true }, orderBy: [{ taxCategory: "asc" }, { lowerBound: "asc" }] });
+    const categories = [...new Map(rows.map((row) => [row.taxCategory, { code: row.taxCategory, label: row.taxCategory === "GENERAL" ? "General" : row.taxCategory.replace(/[_-]+/g, " ") }])).values()];
+    res.json(categories.length ? categories : [{ code: "GENERAL", label: "General" }]);
+  } catch { fail(res, 500, "Could not load approved tax categories"); }
+});
 
 app.get(
   "/api/tax-brackets",
@@ -6782,6 +7820,7 @@ app.post("/api/tax-brackets", auth, permission("TAX_RULES_MANAGE"), async (req, 
       fiscalYear = null,
       authority = null,
       sourceUrl = null,
+      taxCategory = "GENERAL",
     } = req.body;
 
     if (
@@ -6807,7 +7846,9 @@ app.post("/api/tax-brackets", auth, permission("TAX_RULES_MANAGE"), async (req, 
     if (!Number.isFinite(lower) || lower < 0 || (upper !== null && (!Number.isFinite(upper) || upper <= lower))) return fail(res, 400, "Tax band bounds must be non-negative and upper bound must exceed lower bound.");
     const rateCheck = validatePercentage(taxRate, "Tax rate"); if (!rateCheck.valid) return fail(res, 400, rateCheck.message);
     if (!Number.isFinite(fixed) || fixed < 0) return fail(res, 400, "Fixed tax amount must be a valid non-negative amount.");
-    const peers = await prisma.taxBracket.findMany({ where: { fiscalYear: String(fiscalYear).trim(), isActive: true, effectiveFrom: { lte: effectiveToDate || new Date("9999-12-31") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveFromDate } }] } });
+    const categoryCode = String(taxCategory || "GENERAL").trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,40}$/.test(categoryCode)) return fail(res, 400, "Tax category must be a valid category code.");
+    const peers = await prisma.taxBracket.findMany({ where: { fiscalYear: String(fiscalYear).trim(), taxCategory: categoryCode, isActive: true, effectiveFrom: { lte: effectiveToDate || new Date("9999-12-31") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: effectiveFromDate } }] } });
     const overlaps = peers.some((b) => lower <= (b.upperBound == null ? Infinity : Number(b.upperBound)) && (upper == null ? Infinity : upper) >= Number(b.lowerBound));
     if (overlaps) return fail(res, 409, "This tax band overlaps an existing active band for the same fiscal year and effective period. Revise the existing draft or dates first.");
     const x = await prisma.taxBracket.create({
@@ -6825,6 +7866,7 @@ app.post("/api/tax-brackets", auth, permission("TAX_RULES_MANAGE"), async (req, 
         fiscalYear: fiscalYear ? String(fiscalYear).trim() : null,
         authority: authority ? String(authority).trim() : null,
         sourceUrl: sourceUrl ? String(sourceUrl).trim() : null,
+        taxCategory: categoryCode,
         isVerified: false,
         createdById: req.user.id,
         lastEditedById: req.user.id,
@@ -6848,7 +7890,7 @@ app.patch(
     try {
       const data = {};
 
-      for (const k of ["label", "isActive", "fiscalYear", "authority", "sourceUrl"]) {
+      for (const k of ["label", "isActive", "fiscalYear", "authority", "sourceUrl", "taxCategory"]) {
         if (req.body[k] !== undefined) {
           data[k] = req.body[k];
         }
@@ -6881,12 +7923,16 @@ app.patch(
       const rateCheck = validatePercentage(rate, "Tax rate"); if (!rateCheck.valid) return fail(res, 400, rateCheck.message);
       if (!Number.isFinite(fixed) || fixed < 0) return fail(res, 400, "Fixed tax must be a non-negative amount.");
       const fiscalYear = String(data.fiscalYear ?? current.fiscalYear ?? "").trim();
-      const peers = await prisma.taxBracket.findMany({ where: { id: { not: current.id }, fiscalYear, isActive: true, effectiveFrom: { lte: to || new Date("9999-12-31") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: from } }] } });
+      const taxCategory = String(data.taxCategory ?? current.taxCategory ?? "GENERAL").trim().toUpperCase();
+      if (!/^[A-Z0-9_-]{2,40}$/.test(taxCategory)) return fail(res, 400, "Tax category must be a valid category code.");
+      data.taxCategory = taxCategory;
+      const peers = await prisma.taxBracket.findMany({ where: { id: { not: current.id }, fiscalYear, taxCategory, isActive: true, effectiveFrom: { lte: to || new Date("9999-12-31") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: from } }] } });
       if (peers.some((b) => lower <= (b.upperBound == null ? Infinity : Number(b.upperBound)) && (upper == null ? Infinity : Number(upper)) >= Number(b.lowerBound))) return fail(res, 409, "This tax band overlaps another active band for the same fiscal year and effective period.");
-      if (["label", "lowerBound", "upperBound", "rate", "fixedTax", "effectiveFrom", "effectiveTo", "fiscalYear", "authority", "sourceUrl"].some((k) => req.body[k] !== undefined)) {
+      if (["label", "lowerBound", "upperBound", "rate", "fixedTax", "effectiveFrom", "effectiveTo", "fiscalYear", "authority", "sourceUrl", "taxCategory"].some((k) => req.body[k] !== undefined)) {
         data.isVerified = false; data.verifiedAt = null; data.verifiedById = null;
       }
 
+      data.createdById = current.createdById || req.user.id;
       data.lastEditedById = req.user.id;
       data.reviewStatus = "DRAFT";
       data.isActive = false;
@@ -6953,7 +7999,7 @@ app.post("/api/tax-brackets/:id/verify", auth, permission("TAX_RULES_REVIEW"), a
     if (!row.authority || !row.sourceUrl || !row.fiscalYear) return fail(res, 400, "Add fiscal year, issuing authority and official source URL before verification");
     const confirmed = req.body.confirmed === true;
     if (!confirmed) return fail(res, 400, "Reviewer confirmation is required after reviewing the official source");
-    const peers = await prisma.taxBracket.findMany({ where: { id: { not: id }, fiscalYear: row.fiscalYear, isActive: true, effectiveFrom: { lte: row.effectiveTo || new Date("9999-12-31") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: row.effectiveFrom } }] } });
+    const peers = await prisma.taxBracket.findMany({ where: { id: { not: id }, fiscalYear: row.fiscalYear, taxCategory: row.taxCategory || "GENERAL", isActive: true, effectiveFrom: { lte: row.effectiveTo || new Date("9999-12-31") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: row.effectiveFrom } }] } });
     const lower = Number(row.lowerBound), upper = row.upperBound == null ? Infinity : Number(row.upperBound);
     if (peers.some((peer) => lower <= (peer.upperBound == null ? Infinity : Number(peer.upperBound)) && upper >= Number(peer.lowerBound))) return fail(res, 409, "This tax band overlaps an active band for the same fiscal year and effective period. Correct the draft before verification.");
     const updated = await prisma.taxBracket.update({ where: { id }, data: { isVerified: true, isActive: true, reviewStatus: "VERIFIED", verifiedAt: new Date(), verifiedById: req.user.id } });
@@ -6962,6 +8008,532 @@ app.post("/api/tax-brackets/:id/verify", auth, permission("TAX_RULES_REVIEW"), a
     res.json(updated);
   } catch (e) { console.error(e); fail(res, 400, e.message || "Could not verify tax bracket"); }
 });
+
+// Complete tax schedules are created, submitted and verified as one version.
+app.post("/api/tax-schedules", auth, permission("TAX_RULES_MANAGE"), async (req, res) => {
+  try {
+    const company = await prisma.companyProfile.findFirst();
+    if (!company) return fail(res, 404, "Organization fiscal-year settings are not configured.");
+    const startMonth = Number(company.taxYearStartMonth || 7);
+    const now = new Date();
+    const currentStartYear = now.getMonth() + 1 >= startMonth ? now.getFullYear() : now.getFullYear() - 1;
+    const allowedYears = Array.from({ length: 7 }, (_, index) => getFiscalYearLabel(currentStartYear - 3 + index, company.currency || "NPR"));
+    const fiscalYear = String(req.body.fiscalYear || "").trim();
+    if (!allowedYears.includes(fiscalYear)) return fail(res, 400, "Select a fiscal year from the organization's configured fiscal-year options.");
+    const taxCategory = String(req.body.taxCategory || "GENERAL").trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,40}$/.test(taxCategory)) return fail(res, 400, "Tax schedule category must be a valid code.");
+    const genderCriteria = String(req.body.genderCriteria || "ANY").trim().toUpperCase();
+    const maritalStatusCriteria = String(req.body.maritalStatusCriteria || "ANY").trim().toUpperCase();
+    if (!['ANY','MALE','FEMALE','OTHER'].includes(genderCriteria)) return fail(res, 400, "Choose a valid gender eligibility condition.");
+    if (!['ANY','SINGLE','MARRIED','OTHER'].includes(maritalStatusCriteria)) return fail(res, 400, "Choose a valid marital-status eligibility condition.");
+    const effectiveFromCheck = parseStrictDate(req.body.effectiveFrom, "Effective from");
+    const effectiveToCheck = req.body.effectiveTo ? parseStrictDate(req.body.effectiveTo, "Effective to") : { valid: true };
+    if (!effectiveFromCheck.valid) return fail(res, 400, effectiveFromCheck.message);
+    if (!effectiveToCheck.valid) return fail(res, 400, effectiveToCheck.message);
+    const effectiveFrom = dateOnly(req.body.effectiveFrom);
+    const effectiveTo = req.body.effectiveTo ? dateOnly(req.body.effectiveTo) : null;
+    if (effectiveTo && effectiveTo <= effectiveFrom) return fail(res, 400, "Effective end date must be after the start date.");
+    const bands = Array.isArray(req.body.bands) ? req.body.bands.map((band) => ({ lowerBound: Number(band.lowerBound), upperBound: band.upperBound === "" || band.upperBound == null ? null : Number(band.upperBound), rate: Number(band.rate), fixedTax: Number(band.fixedTax || 0), label: String(band.label || req.body.label || "Tax").trim() })) : [];
+    const bandCheck = validateProgressiveTaxBrackets(bands);
+    if (!bandCheck.valid) return fail(res, 400, `Tax schedule is incomplete: ${bandCheck.reason}`);
+    if (bands.some((band) => !Number.isFinite(band.rate) || band.rate < 0 || band.rate > 100 || !Number.isFinite(band.fixedTax) || band.fixedTax < 0)) return fail(res, 400, "Each band must have a valid rate (0–100%) and non-negative fixed tax.");
+    const authority = String(req.body.authority || "").trim();
+    const sourceUrl = String(req.body.sourceUrl || "").trim();
+    if (!authority || !/^https?:\/\//i.test(sourceUrl)) return fail(res, 400, "Issuing authority and official source URL are required.");
+    const existing = await prisma.taxBracket.findMany({ where: { fiscalYear, taxCategory, genderCriteria, maritalStatusCriteria }, select: { scheduleVersion: true } });
+    const scheduleVersion = Math.max(0, ...existing.map((row) => Number(row.scheduleVersion || 1))) + 1;
+    const created = await prisma.$transaction(async (tx) => {
+      const rows = [];
+      for (const band of bands) rows.push(await tx.taxBracket.create({ data: { ...band, fiscalYear, taxCategory, genderCriteria, maritalStatusCriteria, scheduleVersion, effectiveFrom, effectiveTo, authority, sourceUrl, isActive: false, isVerified: false, reviewStatus: "DRAFT", createdById: req.user.id, lastEditedById: req.user.id } }));
+      return rows;
+    });
+    await audit(req, "TAX_SCHEDULE_CREATED", "TAX_SCHEDULE", created[0].id, { fiscalYear, taxCategory, genderCriteria, maritalStatusCriteria, scheduleVersion, bandCount: created.length });
+    res.status(201).json({ scheduleVersion, bands: created });
+  } catch (e) { console.error(e); fail(res, 400, e.message || "Could not create tax schedule"); }
+});
+
+app.patch("/api/tax-schedules/:bandId", auth, permission("TAX_RULES_MANAGE"), async (req, res) => {
+  try {
+    const band = await prisma.taxBracket.findUnique({ where: { id: num(req.params.bandId) } });
+    if (!band) return fail(res, 404, "Tax schedule not found.");
+    const where = { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, genderCriteria: band.genderCriteria, maritalStatusCriteria: band.maritalStatusCriteria, scheduleVersion: band.scheduleVersion };
+    const existing = await prisma.taxBracket.findMany({ where, orderBy: { lowerBound: "asc" } });
+    if (!existing.length || existing.some((row) => row.isVerified || row.isActive || !["DRAFT", "RETURNED"].includes(row.reviewStatus) || (row.createdById && Number(row.createdById) !== Number(req.user.id)))) return fail(res, 409, "Only the original proposer can edit an unverified draft or returned schedule.");
+    const fiscalYear = String(req.body.fiscalYear || "").trim();
+    const company = await prisma.companyProfile.findFirst();
+    if (!company) return fail(res, 404, "Organization fiscal-year settings are not configured.");
+    const startMonth = Number(company.taxYearStartMonth || 7);
+    const now = new Date();
+    const currentStartYear = now.getMonth() + 1 >= startMonth ? now.getFullYear() : now.getFullYear() - 1;
+    const allowedYears = Array.from({ length: 7 }, (_, index) => getFiscalYearLabel(currentStartYear - 3 + index, company.currency || "NPR"));
+    if (!allowedYears.includes(fiscalYear)) return fail(res, 400, "Select a fiscal year from the organization's fiscal-year options.");
+    const taxCategory = String(req.body.taxCategory || "GENERAL").trim().toUpperCase();
+    const genderCriteria = String(req.body.genderCriteria || "ANY").trim().toUpperCase();
+    const maritalStatusCriteria = String(req.body.maritalStatusCriteria || "ANY").trim().toUpperCase();
+    if (fiscalYear !== band.fiscalYear || taxCategory !== band.taxCategory || genderCriteria !== (band.genderCriteria || "ANY") || maritalStatusCriteria !== (band.maritalStatusCriteria || "ANY")) return fail(res, 400, "Fiscal year and eligibility group cannot be changed while correcting a schedule. Create a new schedule for a different group.");
+    if (!/^[A-Z0-9_-]{2,40}$/.test(taxCategory) || !["ANY", "MALE", "FEMALE", "OTHER"].includes(genderCriteria) || !["ANY", "SINGLE", "MARRIED", "OTHER"].includes(maritalStatusCriteria)) return fail(res, 400, "Invalid schedule category or employee eligibility criteria.");
+    const fromCheck = parseStrictDate(req.body.effectiveFrom, "Effective from");
+    const toCheck = req.body.effectiveTo ? parseStrictDate(req.body.effectiveTo, "Effective to") : { valid: true };
+    if (!fromCheck.valid) return fail(res, 400, fromCheck.message);
+    if (!toCheck.valid) return fail(res, 400, toCheck.message);
+    const effectiveFrom = dateOnly(req.body.effectiveFrom);
+    const effectiveTo = req.body.effectiveTo ? dateOnly(req.body.effectiveTo) : null;
+    if (effectiveTo && effectiveTo <= effectiveFrom) return fail(res, 400, "Effective end date must be after the start date.");
+    const bands = Array.isArray(req.body.bands) ? req.body.bands.map((item) => ({ lowerBound: Number(item.lowerBound), upperBound: item.upperBound === "" || item.upperBound == null ? null : Number(item.upperBound), rate: Number(item.rate), fixedTax: Number(item.fixedTax || 0), label: String(item.label || req.body.label || "Tax").trim() })) : [];
+    const check = validateProgressiveTaxBrackets(bands);
+    if (!check.valid) return fail(res, 400, `Tax schedule is incomplete: ${check.reason}`);
+    if (bands.some((item) => !Number.isFinite(item.rate) || item.rate < 0 || item.rate > 100 || !Number.isFinite(item.fixedTax) || item.fixedTax < 0)) return fail(res, 400, "Each band must have a valid rate and non-negative fixed tax.");
+    const authority = String(req.body.authority || "").trim();
+    const sourceUrl = String(req.body.sourceUrl || "").trim();
+    if (!authority || !/^https?:\/\//i.test(sourceUrl)) return fail(res, 400, "Issuing authority and official source URL are required.");
+    const result = await prisma.$transaction(async (tx) => {
+      const next = [];
+      for (let index = 0; index < bands.length; index += 1) {
+        const data = { ...bands[index], fiscalYear, taxCategory, genderCriteria, maritalStatusCriteria, scheduleVersion: band.scheduleVersion, effectiveFrom, effectiveTo, authority, sourceUrl, isActive: false, isVerified: false, reviewStatus: "DRAFT", submittedAt: null, returnedAt: null, returnedById: null, returnNotes: null, lastEditedById: req.user.id };
+        if (existing[index]) next.push(await tx.taxBracket.update({ where: { id: existing[index].id }, data }));
+        else next.push(await tx.taxBracket.create({ data: { ...data, createdById: req.user.id } }));
+      }
+      if (existing.length > bands.length) await tx.taxBracket.deleteMany({ where: { id: { in: existing.slice(bands.length).map((row) => row.id) } } });
+      return next;
+    });
+    await audit(req, "TAX_SCHEDULE_UPDATED", "TAX_SCHEDULE", band.id, { ...where, fields: ["bands", "eligibility", "fiscalYear", "effectiveDates"] });
+    res.json({ scheduleVersion: band.scheduleVersion, bands: result });
+  } catch (e) { console.error(e); fail(res, 400, e.message || "Could not update tax schedule"); }
+});
+
+app.post("/api/tax-schedules/:bandId/submit", auth, permission("TAX_RULES_MANAGE"), async (req, res) => {
+  try {
+    const band = await prisma.taxBracket.findUnique({ where: { id: num(req.params.bandId) } });
+    if (!band) return fail(res, 404, "Tax schedule not found.");
+    const where = { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, genderCriteria: band.genderCriteria, maritalStatusCriteria: band.maritalStatusCriteria, scheduleVersion: band.scheduleVersion };
+    const rows = await prisma.taxBracket.findMany({ where, orderBy: { lowerBound: "asc" } });
+    if (!rows.length || rows.some((row) => !["DRAFT", "RETURNED"].includes(row.reviewStatus) || row.isVerified || (row.createdById && Number(row.createdById) !== Number(req.user.id)))) return fail(res, 409, "All bands must be editable drafts from the original proposer before submitting the schedule.");
+    const check = validateProgressiveTaxBrackets(rows);
+    if (!check.valid) return fail(res, 400, `Tax schedule is incomplete: ${check.reason}`);
+    if (!band.authority || !band.sourceUrl) return fail(res, 400, "Issuing authority and official source URL are required.");
+    const updated = await prisma.taxBracket.updateMany({ where, data: { reviewStatus: "PENDING_REVIEW", submittedAt: new Date(), lastEditedById: req.user.id, isActive: false, isVerified: false } });
+    await audit(req, "TAX_SCHEDULE_SUBMITTED", "TAX_SCHEDULE", band.id, { ...where, bandCount: updated.count });
+    res.json({ ok: true, submittedCount: updated.count });
+  } catch (e) { fail(res, 400, e.message || "Could not submit tax schedule"); }
+});
+
+app.post("/api/tax-schedules/:bandId/return", auth, permission("TAX_RULES_REVIEW"), async (req, res) => {
+  try {
+    const band = await prisma.taxBracket.findUnique({ where: { id: num(req.params.bandId) } });
+    if (!band) return fail(res, 404, "Tax schedule not found.");
+    const where = { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, genderCriteria: band.genderCriteria, maritalStatusCriteria: band.maritalStatusCriteria, scheduleVersion: band.scheduleVersion };
+    const rows = await prisma.taxBracket.findMany({ where });
+    if (!rows.length || rows.some((row) => row.reviewStatus !== "PENDING_REVIEW" || isMakerCheckerConflict(req.user.id, [row.createdById, row.lastEditedById]))) return fail(res, 403, "Only an independent reviewer can return this submitted schedule.");
+    const returnNotes = String(req.body.returnNotes || "").trim();
+    if (returnNotes.length < 5) return fail(res, 400, "Provide correction comments of at least five characters.");
+    const updated = await prisma.taxBracket.updateMany({ where, data: { reviewStatus: "RETURNED", returnedAt: new Date(), returnedById: req.user.id, returnNotes, isActive: false, isVerified: false } });
+    await notify(band.createdById, "Income tax schedule returned for correction", `FY ${band.fiscalYear} · ${band.taxCategory} was returned. Comments: ${returnNotes}`, "TAX_RULE_RETURNED");
+    await audit(req, "TAX_SCHEDULE_RETURNED", "TAX_SCHEDULE", band.id, { ...where, returnNotes, bandCount: updated.count });
+    res.json({ ok: true, returnedCount: updated.count });
+  } catch (e) { fail(res, 400, e.message || "Could not return tax schedule"); }
+});
+
+app.post("/api/tax-schedules/:bandId/verify", auth, permission("TAX_RULES_REVIEW"), async (req, res) => {
+  try {
+    const band = await prisma.taxBracket.findUnique({ where: { id: num(req.params.bandId) } });
+    if (!band) return fail(res, 404, "Tax schedule not found.");
+    const where = { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, genderCriteria: band.genderCriteria, maritalStatusCriteria: band.maritalStatusCriteria, scheduleVersion: band.scheduleVersion };
+    const rows = await prisma.taxBracket.findMany({ where, orderBy: { lowerBound: "asc" } });
+    if (!rows.length || rows.some((row) => row.reviewStatus !== "PENDING_REVIEW" || isMakerCheckerConflict(req.user.id, [row.createdById, row.lastEditedById]))) return fail(res, 403, "Only an independent reviewer can verify this submitted schedule.");
+    if (req.body.confirmed !== true) return fail(res, 400, "Reviewer confirmation is required.");
+    const check = validateProgressiveTaxBrackets(rows);
+    if (!check.valid) return fail(res, 400, `Tax schedule is incomplete: ${check.reason}`);
+    const existingGroups = await prisma.taxBracket.findMany({ where: { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, isActive: true, effectiveFrom: { lte: band.effectiveTo || new Date("9999-12-31T00:00:00.000Z") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: band.effectiveFrom } }] }, select: { genderCriteria: true, maritalStatusCriteria: true, scheduleVersion: true } });
+    if (existingGroups.some((group) => taxEligibilityGroupsConflict(group, band) && !(group.genderCriteria === band.genderCriteria && group.maritalStatusCriteria === band.maritalStatusCriteria))) return fail(res, 409, "This schedule's gender/marital eligibility overlaps another schedule at the same specificity. Use one unambiguous eligibility group.");
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.taxBracket.updateMany({ where: { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, genderCriteria: band.genderCriteria, maritalStatusCriteria: band.maritalStatusCriteria, scheduleVersion: { lt: band.scheduleVersion }, effectiveFrom: { lte: band.effectiveTo || new Date("9999-12-31T00:00:00.000Z") }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: band.effectiveFrom } }] }, data: { isActive: false } });
+      return tx.taxBracket.updateMany({ where, data: { isActive: true, isVerified: true, reviewStatus: "VERIFIED", verifiedAt: new Date(), verifiedById: req.user.id } });
+    });
+    await audit(req, "TAX_SCHEDULE_VERIFIED", "TAX_SCHEDULE", band.id, { ...where, bandCount: result.count });
+    await notify(band.createdById, "Income tax schedule verified", `FY ${band.fiscalYear} · ${band.taxCategory} schedule v${band.scheduleVersion} was verified and activated.`, "TAX_RULE_VERIFIED");
+    res.json({ ok: true, verifiedCount: result.count });
+  } catch (e) { console.error(e); fail(res, 400, e.message || "Could not verify tax schedule"); }
+});
+
+app.delete("/api/tax-schedules/:bandId", auth, permission("TAX_RULES_MANAGE"), async (req, res) => {
+  try {
+    const band = await prisma.taxBracket.findUnique({ where: { id: num(req.params.bandId) } });
+    if (!band) return fail(res, 404, "Tax schedule not found.");
+    const where = { fiscalYear: band.fiscalYear, taxCategory: band.taxCategory, genderCriteria: band.genderCriteria, maritalStatusCriteria: band.maritalStatusCriteria, scheduleVersion: band.scheduleVersion };
+    const rows = await prisma.taxBracket.findMany({ where });
+    if (!rows.length || rows.some((row) => row.isVerified || row.isActive || !["DRAFT", "RETURNED"].includes(row.reviewStatus) || (row.createdById && Number(row.createdById) !== Number(req.user.id)))) return fail(res, 409, "Only the original proposer can delete an unverified draft or returned schedule. Verified history is protected.");
+    await prisma.taxBracket.deleteMany({ where });
+    await audit(req, "TAX_SCHEDULE_DELETED", "TAX_SCHEDULE", band.id, { ...where, bandCount: rows.length });
+    res.json({ ok: true, deletedCount: rows.length });
+  } catch (e) { fail(res, 400, e.message || "Could not delete tax schedule"); }
+});
+
+/* =========================================================
+   CONFIGURATION CHANGE REQUESTS — VERSIONED CORRECTION / RETIREMENT
+   No configuration row is physically deleted. Corrections create a
+   new draft version after independent approval; normal verification
+   is still required before the replacement can affect payroll.
+========================================================= */
+const CONFIG_CHANGE_TYPES = {
+  TAX_SCHEDULE: {
+    model: "taxBracket", manage: "TAX_RULES_MANAGE", review: "TAX_RULES_REVIEW",
+    fields: [],
+  },
+  STATUTORY_CONFIG: {
+    model: "statutoryConfig", manage: "STATUTORY_RULES_MANAGE", review: "STATUTORY_RULES_REVIEW",
+    fields: ["employeeRate", "employerRate", "baseType", "baseDefinition", "effectiveFrom", "effectiveTo", "authority", "referenceNumber", "sourceUrl", "changeReason"],
+  },
+  STATUTORY_ENROLLMENT: {
+    model: "statutoryEnrollment", manage: "SCHEME_ASSIGNMENTS_MANAGE", review: "SCHEME_ASSIGNMENTS_REVIEW",
+    fields: ["externalId", "effectiveFrom", "effectiveTo", "reason", "evidenceReference", "evidenceUrl"],
+  },
+  OTHER_EMPLOYER_CONTRIBUTION_RULE: {
+    model: "otherEmployerContributionRule", manage: "EMPLOYER_CONTRIBUTIONS_MANAGE", review: "EMPLOYER_CONTRIBUTIONS_REVIEW",
+    fields: ["calculation", "rate", "fixedAmount", "baseType", "effectiveFrom", "effectiveTo", "authority", "sourceUrl", "sourceReference"],
+  },
+  EMPLOYEE_DEDUCTION_RULE: {
+    model: "employeeDeductionRule", manage: "PAYROLL_PROCESS", review: "PAYROLL_APPROVE",
+    fields: ["name", "description", "calculationType", "amount", "rate", "baseType", "frequency", "effectiveFrom", "effectiveTo"],
+  },
+  EMPLOYEE_DEDUCTION_ASSIGNMENT: {
+    model: "employeeDeductionAssignment", manage: "PAYROLL_PROCESS", review: "PAYROLL_APPROVE",
+    fields: ["amountOverride", "rateOverride", "effectiveFrom", "effectiveTo", "reason", "authorizationBasis", "authorizationReference", "authorizedAt", "supportingDocumentRef", "recoveryBalance"],
+  },
+};
+
+function correctionDate(value, fallback) {
+  if (value === undefined) return fallback;
+  if (value === null || value === "") return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) throw new Error("A correction contains an invalid date.");
+  return parsed;
+}
+
+function cleanConfigurationCorrection(type, input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Provide correction fields as an object.");
+  const allowed = CONFIG_CHANGE_TYPES[type].fields;
+  const data = {};
+  for (const [key, raw] of Object.entries(input)) {
+    if (!allowed.includes(key)) throw new Error(`Field ${key} cannot be changed through a correction request.`);
+    if (["effectiveFrom", "effectiveTo", "authorizedAt"].includes(key)) {
+      if (raw === null || raw === "") {
+        if (key === "effectiveFrom") throw new Error("effectiveFrom cannot be empty.");
+        data[key] = null; continue;
+      }
+      const date = new Date(raw);
+      if (Number.isNaN(date.getTime())) throw new Error(`${key} must be a valid date.`);
+      data[key] = date.toISOString();
+    } else if (["lowerBound", "upperBound", "rate", "fixedTax", "employeeRate", "employerRate", "amount", "amountOverride", "rateOverride", "recoveryBalance"].includes(key)) {
+      if (raw === null || raw === "") { data[key] = null; continue; }
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0) throw new Error(`${key} must be a non-negative number.`);
+      if (["rate", "employeeRate", "employerRate", "rateOverride"].includes(key) && value > 100) throw new Error(`${key} cannot exceed 100.`);
+      data[key] = value;
+    } else if (key === "baseDefinition") {
+      if (raw !== null && (typeof raw !== "object" || Array.isArray(raw))) throw new Error("baseDefinition must be an object or null.");
+      data[key] = raw;
+    } else {
+      data[key] = raw == null ? null : String(raw).trim();
+    }
+  }
+  if (!Object.keys(data).length) throw new Error("Provide at least one field to correct.");
+  if (data.sourceUrl && !/^https:\/\//i.test(data.sourceUrl)) throw new Error("Official source URLs must use HTTPS.");
+  return data;
+}
+
+async function createCorrectedConfigurationVersion(tx, request, config, now) {
+  const model = tx[config.model];
+  const old = await model.findUnique({ where: { id: request.entityId } });
+  if (!old) throw new Error("The configuration record no longer exists.");
+  const patch = request.proposedData || {};
+  let created;
+  if (request.entityType === "TAX_BRACKET") {
+    await tx.taxBracket.update({ where: { id: old.id }, data: { isActive: false, reviewStatus: "SUPERSEDED" } });
+    created = await tx.taxBracket.create({ data: {
+      label: patch.label ?? old.label, lowerBound: patch.lowerBound ?? old.lowerBound,
+      upperBound: patch.upperBound === undefined ? old.upperBound : patch.upperBound,
+      rate: patch.rate ?? old.rate, fixedTax: patch.fixedTax === undefined ? old.fixedTax : patch.fixedTax,
+      effectiveFrom: correctionDate(patch.effectiveFrom, old.effectiveFrom),
+      effectiveTo: correctionDate(patch.effectiveTo, old.effectiveTo),
+      fiscalYear: patch.fiscalYear ?? old.fiscalYear, authority: patch.authority ?? old.authority,
+      sourceUrl: patch.sourceUrl ?? old.sourceUrl, taxCategory: patch.taxCategory ?? old.taxCategory,
+      createdById: request.createdById, lastEditedById: request.createdById,
+      isActive: false, isVerified: false, reviewStatus: "DRAFT",
+    } });
+  } else if (request.entityType === "STATUTORY_CONFIG") {
+    const latest = await tx.statutoryConfig.findFirst({ where: { scheme: old.scheme }, orderBy: { version: "desc" }, select: { version: true } });
+    created = await tx.statutoryConfig.create({ data: {
+      scheme: old.scheme, version: Number(latest?.version || 0) + 1, status: StatutoryRuleStatus.DRAFT,
+      effectiveFrom: correctionDate(patch.effectiveFrom, old.effectiveFrom),
+      effectiveTo: correctionDate(patch.effectiveTo, old.effectiveTo),
+      employeeRate: patch.employeeRate ?? old.employeeRate, employerRate: patch.employerRate ?? old.employerRate,
+      baseType: patch.baseType ?? old.baseType, baseDefinition: patch.baseDefinition === undefined ? old.baseDefinition : patch.baseDefinition,
+      authority: patch.authority ?? old.authority, referenceNumber: patch.referenceNumber ?? old.referenceNumber,
+      sourceUrl: patch.sourceUrl ?? old.sourceUrl, changeReason: patch.changeReason ?? `Correction of version ${old.version}`,
+      createdById: request.createdById, lastEditedById: request.createdById, reviewStatus: "DRAFT",
+    } });
+    // Keep the currently verified rule active until the replacement draft
+    // passes its own independent verification and activation.
+  } else if (request.entityType === "OTHER_EMPLOYER_CONTRIBUTION_RULE") {
+    const nextName = old.name;
+    const latest = await tx.otherEmployerContributionRule.findFirst({ where: { name: nextName }, orderBy: { version: "desc" }, select: { version: true } });
+    const calculation = patch.calculation ?? old.calculation;
+    if (!["PERCENTAGE", "FIXED_MONTHLY"].includes(calculation)) throw new Error("The corrected employer contribution calculation type is invalid.");
+    const baseType = patch.baseType ?? old.baseType;
+    if (!["BASIC", "ALLOWANCES", "GROSS"].includes(baseType)) throw new Error("The corrected employer contribution base is invalid.");
+    const rate = calculation === "PERCENTAGE" ? Number(patch.rate ?? old.rate) : null;
+    const fixedAmount = calculation === "FIXED_MONTHLY" ? Number(patch.fixedAmount ?? old.fixedAmount) : null;
+    const authority = String(patch.authority ?? old.authority ?? "").trim();
+    const sourceUrl = patch.sourceUrl === undefined ? old.sourceUrl : patch.sourceUrl;
+    const sourceReference = patch.sourceReference === undefined ? old.sourceReference : patch.sourceReference;
+    if (!authority || (!sourceUrl && !sourceReference)) throw new Error("The corrected employer contribution rule must retain an authority and official URL or internal policy reference.");
+    if (sourceUrl && !/^https:\/\//i.test(sourceUrl)) throw new Error("The corrected employer contribution source URL must use HTTPS.");
+    if (calculation === "PERCENTAGE" && (!Number.isFinite(rate) || rate < 0 || rate > 100)) throw new Error("The corrected contribution rate must be between 0 and 100 percent.");
+    if (calculation === "FIXED_MONTHLY" && (!Number.isFinite(fixedAmount) || fixedAmount <= 0)) throw new Error("The corrected fixed monthly amount must be positive.");
+    // The old verified rule remains active until the new version is verified.
+    created = await tx.otherEmployerContributionRule.create({ data: {
+      name: nextName, calculation, rate, fixedAmount, baseType,
+      effectiveFrom: correctionDate(patch.effectiveFrom, old.effectiveFrom),
+      effectiveTo: correctionDate(patch.effectiveTo, old.effectiveTo),
+      authority, sourceUrl, sourceReference,
+      version: Number(latest?.version || 0) + 1, isActive: false, isVerified: false,
+      createdById: request.createdById, lastEditedById: request.createdById, reviewStatus: "DRAFT",
+    } });
+  } else if (request.entityType === "STATUTORY_ENROLLMENT") {
+    await tx.statutoryEnrollment.update({ where: { id: old.id }, data: { status: StatutoryEnrollmentStatus.ENDED, effectiveTo: old.effectiveFrom > now ? old.effectiveFrom : now, reviewStatus: "SUPERSEDED" } });
+    created = await tx.statutoryEnrollment.create({ data: {
+      employeeId: old.employeeId, scheme: old.scheme, status: StatutoryEnrollmentStatus.PENDING,
+      externalId: patch.externalId === undefined ? old.externalId : patch.externalId,
+      effectiveFrom: correctionDate(patch.effectiveFrom, old.effectiveFrom),
+      effectiveTo: correctionDate(patch.effectiveTo, old.effectiveTo),
+      reason: patch.reason ?? `Correction of assignment ${old.id}`,
+      evidenceReference: patch.evidenceReference === undefined ? old.evidenceReference : patch.evidenceReference,
+      evidenceUrl: patch.evidenceUrl === undefined ? old.evidenceUrl : patch.evidenceUrl,
+      recordedById: request.createdById, lastEditedById: request.createdById,
+      reviewStatus: "PENDING_REVIEW", submittedAt: now,
+    } });
+  } else if (request.entityType === "EMPLOYEE_DEDUCTION_RULE") {
+    await tx.employeeDeductionRule.update({ where: { id: old.id }, data: { isActive: false, reviewStatus: "SUPERSEDED" } });
+    created = await tx.employeeDeductionRule.create({ data: {
+      code: `${old.code}-R${request.id}`, name: patch.name ?? old.name,
+      description: patch.description === undefined ? old.description : patch.description,
+      calculationType: patch.calculationType ?? old.calculationType,
+      amount: patch.amount ?? old.amount, rate: patch.rate === undefined ? old.rate : patch.rate,
+      baseType: patch.baseType ?? old.baseType, frequency: patch.frequency ?? old.frequency,
+      effectiveFrom: correctionDate(patch.effectiveFrom, old.effectiveFrom),
+      effectiveTo: correctionDate(patch.effectiveTo, old.effectiveTo),
+      isActive: false, reviewStatus: "DRAFT", createdById: request.createdById,
+    } });
+    // Carry active employee assignments forward as individual drafts. They
+    // must each be independently reviewed before deductions resume.
+    const activeAssignments = await tx.employeeDeductionAssignment.findMany({
+      where: { ruleId: old.id, status: "ACTIVE", reviewStatus: "APPROVED" },
+    });
+    for (const assignment of activeAssignments) {
+      const replacement = await tx.employeeDeductionAssignment.create({ data: {
+        employeeId: assignment.employeeId, ruleId: created.id,
+        amountOverride: assignment.amountOverride, rateOverride: assignment.rateOverride,
+        effectiveFrom: assignment.effectiveFrom, effectiveTo: assignment.effectiveTo,
+        reason: `Reassignment after rule correction request #${request.id}: ${assignment.reason}`,
+        authorizationBasis: assignment.authorizationBasis,
+        authorizationReference: assignment.authorizationReference,
+        authorizedAt: assignment.authorizedAt,
+        supportingDocumentRef: assignment.supportingDocumentRef,
+        recoveryBalance: assignment.recoveryBalance,
+        recoveredAmount: 0, status: "PENDING_REVIEW", reviewStatus: "DRAFT",
+        createdById: request.createdById,
+      } });
+      await tx.auditLog.create({ data: {
+        userId: request.createdById, action: "DEDUCTION_ASSIGNMENT_COPIED_FOR_RULE_CORRECTION",
+        entity: "EMPLOYEE_DEDUCTION_ASSIGNMENT", entityId: String(replacement.id),
+        metadata: { sourceAssignmentId: assignment.id, sourceRuleId: old.id, replacementRuleId: created.id, requestId: request.id },
+      } });
+    }
+  } else if (request.entityType === "EMPLOYEE_DEDUCTION_ASSIGNMENT") {
+    await tx.employeeDeductionAssignment.update({ where: { id: old.id }, data: { status: "ENDED", effectiveTo: old.effectiveFrom > now ? old.effectiveFrom : now, reviewStatus: "SUPERSEDED" } });
+    created = await tx.employeeDeductionAssignment.create({ data: {
+      employeeId: old.employeeId, ruleId: old.ruleId,
+      amountOverride: patch.amountOverride === undefined ? old.amountOverride : patch.amountOverride,
+      rateOverride: patch.rateOverride === undefined ? old.rateOverride : patch.rateOverride,
+      effectiveFrom: correctionDate(patch.effectiveFrom, old.effectiveFrom),
+      effectiveTo: correctionDate(patch.effectiveTo, old.effectiveTo),
+      reason: patch.reason ?? `Correction of assignment ${old.id}`,
+      authorizationBasis: patch.authorizationBasis ?? old.authorizationBasis,
+      authorizationReference: patch.authorizationReference ?? old.authorizationReference,
+      authorizedAt: correctionDate(patch.authorizedAt, old.authorizedAt),
+      supportingDocumentRef: patch.supportingDocumentRef === undefined ? old.supportingDocumentRef : patch.supportingDocumentRef,
+      recoveryBalance: patch.recoveryBalance === undefined ? old.recoveryBalance : patch.recoveryBalance,
+      recoveredAmount: 0, status: "PENDING_REVIEW", reviewStatus: "DRAFT",
+      createdById: request.createdById,
+    } });
+  }
+  if (!created) throw new Error("The replacement configuration could not be created.");
+  if (created.effectiveTo && created.effectiveTo <= created.effectiveFrom) throw new Error("The corrected effective end date must be after its start date.");
+  if (request.entityType === "TAX_BRACKET") {
+    if (Number(created.lowerBound) < 0 || (created.upperBound != null && Number(created.upperBound) <= Number(created.lowerBound)) || Number(created.rate) < 0 || Number(created.rate) > 100 || Number(created.fixedTax || 0) < 0) throw new Error("The corrected tax band has invalid bounds, rate or fixed tax.");
+    if (!/^[A-Z0-9_-]{2,40}$/.test(String(created.taxCategory || "GENERAL"))) throw new Error("The corrected tax category is invalid.");
+  }
+  if (request.entityType === "STATUTORY_CONFIG") {
+    if (Number(created.employeeRate) < 0 || Number(created.employeeRate) > 100 || Number(created.employerRate) < 0 || Number(created.employerRate) > 100) throw new Error("Statutory contribution rates must be between 0 and 100.");
+  }
+  if (request.entityType === "EMPLOYEE_DEDUCTION_RULE") {
+    if (!["FIXED", "PERCENTAGE"].includes(created.calculationType) || !["BASIC", "GROSS"].includes(created.baseType) || !["RECURRING", "ONE_TIME"].includes(created.frequency)) throw new Error("The corrected deduction rule has an invalid calculation type, base or frequency.");
+    if (created.calculationType === "FIXED" && Number(created.amount) <= 0) throw new Error("A fixed deduction must have a positive amount.");
+    if (created.calculationType === "PERCENTAGE" && (!(Number(created.rate) > 0) || Number(created.rate) > 100)) throw new Error("A percentage deduction rate must be greater than zero and no more than 100.");
+  }
+  if (request.entityType === "EMPLOYEE_DEDUCTION_ASSIGNMENT") {
+    if (!created.authorizationReference || String(created.authorizationReference).length < 5 || !created.authorizedAt) throw new Error("The corrected deduction assignment must retain a valid authorization reference and date.");
+    const assignedRule = await tx.employeeDeductionRule.findUnique({ where: { id: created.ruleId }, select: { frequency: true } });
+    if (created.recoveryBalance != null && (!(Number(created.recoveryBalance) > 0) || assignedRule?.frequency !== "RECURRING")) throw new Error("The recovery balance must be positive and use a recurring rule.");
+  }
+  return created;
+}
+
+async function retireConfigurationVersion(tx, request, config, now) {
+  const model = tx[config.model];
+  const old = await model.findUnique({ where: { id: request.entityId } });
+  if (!old) throw new Error("The configuration record no longer exists.");
+  if (request.entityType === "TAX_SCHEDULE") {
+    const where = { fiscalYear: old.fiscalYear, taxCategory: old.taxCategory, genderCriteria: old.genderCriteria, maritalStatusCriteria: old.maritalStatusCriteria, scheduleVersion: old.scheduleVersion };
+    const rows = await tx.taxBracket.findMany({ where });
+    if (!rows.length || rows.some((row) => !row.isVerified)) throw new Error("Only a complete verified tax schedule can be retired through approval.");
+    await tx.taxBracket.updateMany({ where, data: { isActive: false, reviewStatus: "RETIRED" } });
+    return tx.taxBracket.findFirst({ where, orderBy: { lowerBound: "asc" } });
+  }
+  if (request.entityType === "TAX_BRACKET") return tx.taxBracket.update({ where: { id: old.id }, data: { isActive: false, reviewStatus: "RETIRED" } });
+  if (request.entityType === "OTHER_EMPLOYER_CONTRIBUTION_RULE") return tx.otherEmployerContributionRule.update({ where: { id: old.id }, data: { isActive: false, reviewStatus: "RETIRED" } });
+  if (request.entityType === "STATUTORY_CONFIG") return tx.statutoryConfig.update({ where: { id: old.id }, data: { status: StatutoryRuleStatus.CANCELLED, effectiveTo: old.effectiveTo && old.effectiveTo < now ? old.effectiveTo : (old.effectiveFrom > now ? old.effectiveFrom : now), reviewStatus: "RETIRED" } });
+  if (request.entityType === "STATUTORY_ENROLLMENT") return tx.statutoryEnrollment.update({ where: { id: old.id }, data: { status: StatutoryEnrollmentStatus.ENDED, effectiveTo: old.effectiveTo && old.effectiveTo < now ? old.effectiveTo : (old.effectiveFrom > now ? old.effectiveFrom : now), reviewStatus: "RETIRED" } });
+  if (request.entityType === "EMPLOYEE_DEDUCTION_RULE") return tx.employeeDeductionRule.update({ where: { id: old.id }, data: { isActive: false, reviewStatus: "RETIRED" } });
+  if (request.entityType === "EMPLOYEE_DEDUCTION_ASSIGNMENT") return tx.employeeDeductionAssignment.update({ where: { id: old.id }, data: { status: "ENDED", effectiveTo: old.effectiveTo && old.effectiveTo < now ? old.effectiveTo : (old.effectiveFrom > now ? old.effectiveFrom : now), reviewStatus: "RETIRED" } });
+  throw new Error("Unsupported configuration type.");
+}
+
+app.get("/api/configuration-changes", auth, async (req, res) => {
+  try {
+    const types = [];
+    for (const [type, c] of Object.entries(CONFIG_CHANGE_TYPES)) {
+      if (await hasPermission(req.user.id, req.user.role, c.manage) || await hasPermission(req.user.id, req.user.role, c.review)) types.push(type);
+    }
+    const where = types.length ? { entityType: { in: types } } : { createdById: req.user.id };
+    if (req.query.status) where.status = String(req.query.status).toUpperCase();
+    const rows = await prisma.configurationChangeRequest.findMany({ where, orderBy: { createdAt: "desc" }, take: 200 });
+    res.json(rows);
+  } catch (e) { fail(res, 500, e.message || "Could not load configuration change requests"); }
+});
+
+app.post("/api/configuration-changes", auth, async (req, res) => {
+  try {
+    const entityType = String(req.body.entityType || "").toUpperCase();
+    const config = CONFIG_CHANGE_TYPES[entityType];
+    const action = String(req.body.action || "").toUpperCase();
+    const entityId = num(req.body.entityId);
+    const reason = String(req.body.reason || "").trim();
+    if (!config || !["CORRECT", "RETIRE"].includes(action) || !Number.isInteger(entityId) || entityId <= 0 || reason.length < 8) return fail(res, 400, "Choose a supported record, correction or retirement, and provide a reason of at least eight characters.");
+    if (!(await hasPermission(req.user.id, req.user.role, config.manage))) return fail(res, 403, `Permission required: ${config.manage}`);
+    if (entityType === "TAX_SCHEDULE" && action !== "RETIRE") return fail(res, 400, "A verified tax schedule is corrected by creating a new complete schedule version; only retirement is requested here.");
+    const proposedData = action === "CORRECT" ? cleanConfigurationCorrection(entityType, req.body.proposedData) : null;
+    const existing = await prisma[config.model].findUnique({ where: { id: entityId } });
+    if (!existing) return fail(res, 404, "Configuration record not found.");
+    if (entityType === "TAX_SCHEDULE") {
+      const scheduleRows = await prisma.taxBracket.findMany({ where: { fiscalYear: existing.fiscalYear, taxCategory: existing.taxCategory, genderCriteria: existing.genderCriteria, maritalStatusCriteria: existing.maritalStatusCriteria, scheduleVersion: existing.scheduleVersion } });
+      if (!scheduleRows.length || scheduleRows.some((row) => !row.isVerified) || !scheduleRows.some((row) => row.isActive)) return fail(res, 409, "Only a currently active, fully verified tax schedule can be submitted for retirement.");
+    }
+    if (entityType === "OTHER_EMPLOYER_CONTRIBUTION_RULE") {
+      if (!existing.isVerified) return fail(res, 409, "Only a verified employer contribution rule can be corrected or retired through configuration approval.");
+      if (action === "RETIRE" && !existing.isActive) return fail(res, 409, "Only an active verified employer contribution rule can be submitted for retirement.");
+    }
+    if (entityType === "STATUTORY_ENROLLMENT") {
+      if (!existing.reviewStatus || !["VERIFIED", "APPROVED"].includes(existing.reviewStatus)) return fail(res, 409, "Only a verified employee statutory assignment can be corrected or retired through configuration approval.");
+      if (action === "RETIRE" && existing.status !== StatutoryEnrollmentStatus.APPLICABLE) return fail(res, 409, "Only an applicable verified employee statutory assignment can be submitted for retirement.");
+    }
+    const pending = await prisma.configurationChangeRequest.findFirst({ where: { entityType, entityId, status: "PENDING_REVIEW" } });
+    if (pending) return fail(res, 409, `A change request (#${pending.id}) is already awaiting review for this record.`);
+    const request = await prisma.configurationChangeRequest.create({ data: { entityType, entityId, action, reason, proposedData, createdById: req.user.id } });
+    await audit(req, `CONFIGURATION_${action}_REQUESTED`, entityType, entityId, { requestId: request.id, reason });
+    const reviewers = await prisma.user.findMany({ where: { isActive: true, role: { in: [Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER] } }, select: { id: true, role: true } });
+    await Promise.all(reviewers.filter((reviewer) => reviewer.id !== req.user.id).map(async (reviewer) => { if (await hasPermission(reviewer.id, reviewer.role, config.review)) await notify(reviewer.id, "Payroll configuration change awaiting review", `${entityType} #${entityId} has a new ${action.toLowerCase()} request #${request.id}.`, "CONFIGURATION_CHANGE_REVIEW"); }));
+    res.status(201).json(request);
+  } catch (e) { fail(res, 400, e.message || "Could not create configuration change request"); }
+});
+
+app.post("/api/configuration-changes/:id/resubmit", auth, async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const previous = await prisma.configurationChangeRequest.findUnique({ where: { id } });
+    if (!previous) return fail(res, 404, "Configuration change request not found.");
+    if (!["RETURNED", "REJECTED"].includes(previous.status)) return fail(res, 409, "Only a returned or rejected request can be resubmitted.");
+    if (Number(previous.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original requester can resubmit this request.");
+    const priorResubmission = await prisma.configurationChangeRequest.findFirst({ where: { parentRequestId: previous.id } });
+    if (priorResubmission) return fail(res, 409, `This request already has a resubmission (#${priorResubmission.id}). Continue from the latest request in the chain.`);
+    const config = CONFIG_CHANGE_TYPES[previous.entityType];
+    if (!config || !(await hasPermission(req.user.id, req.user.role, config.manage))) return fail(res, 403, "You do not have permission to resubmit this configuration request.");
+    const reason = String(req.body.reason || "").trim();
+    if (reason.length < 8) return fail(res, 400, "Provide an updated reason of at least eight characters.");
+    const proposedData = previous.action === "CORRECT" ? cleanConfigurationCorrection(previous.entityType, req.body.proposedData) : null;
+    const pending = await prisma.configurationChangeRequest.findFirst({ where: { entityType: previous.entityType, entityId: previous.entityId, status: "PENDING_REVIEW" } });
+    if (pending) return fail(res, 409, `A change request (#${pending.id}) is already awaiting review for this record.`);
+    const next = await prisma.configurationChangeRequest.create({ data: { entityType: previous.entityType, entityId: previous.entityId, action: previous.action, reason, proposedData, createdById: req.user.id, parentRequestId: previous.id } });
+    await audit(req, "CONFIGURATION_CHANGE_RESUBMITTED", previous.entityType, previous.entityId, { previousRequestId: previous.id, requestId: next.id, reason });
+    const reviewers = await prisma.user.findMany({ where: { isActive: true, role: { in: [Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER] } }, select: { id: true, role: true } });
+    await Promise.all(reviewers.filter((reviewer) => reviewer.id !== req.user.id).map(async (reviewer) => { if (await hasPermission(reviewer.id, reviewer.role, config.review)) await notify(reviewer.id, "Payroll configuration change resubmitted", `${previous.entityType} #${previous.entityId} has been resubmitted as request #${next.id}.`, "CONFIGURATION_CHANGE_REVIEW"); }));
+    res.status(201).json(next);
+  } catch (e) { fail(res, 400, e.message || "Could not resubmit configuration change request"); }
+});
+
+app.delete("/api/configuration-changes/:id", auth, async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const row = await prisma.configurationChangeRequest.findUnique({ where: { id } });
+    if (!row) return fail(res, 404, "Configuration change request not found.");
+    if (!["RETURNED", "REJECTED"].includes(row.status)) return fail(res, 409, "Only returned or rejected requests can be deleted. Pending and approved requests are protected.");
+    if (Number(row.createdById) !== Number(req.user.id)) return fail(res, 403, "Only the original requester can delete this request.");
+    const child = await prisma.configurationChangeRequest.findFirst({ where: { parentRequestId: id } });
+    if (child) return fail(res, 409, "This request has a resubmission linked to it; keep it to preserve the review history.");
+    await audit(req, "CONFIGURATION_CHANGE_REQUEST_DELETED", row.entityType, row.entityId, { requestId: id, status: row.status });
+    await prisma.configurationChangeRequest.delete({ where: { id } });
+    res.json({ ok: true, id });
+  } catch (e) { fail(res, 400, e.message || "Could not delete configuration change request"); }
+});
+
+app.post("/api/configuration-changes/:id/review", auth, async (req, res) => {
+  try {
+    const id = num(req.params.id);
+    const decision = String(req.body.decision || "").toUpperCase();
+    const notes = String(req.body.notes || "").trim();
+    const request = await prisma.configurationChangeRequest.findUnique({ where: { id } });
+    if (!request) return fail(res, 404, "Configuration change request not found.");
+    const config = CONFIG_CHANGE_TYPES[request.entityType];
+    if (!config) return fail(res, 400, "Unsupported configuration type.");
+    if (!(await hasPermission(req.user.id, req.user.role, config.review))) return fail(res, 403, `Permission required: ${config.review}`);
+    if (request.status !== "PENDING_REVIEW") return fail(res, 409, "This change request has already been reviewed.");
+    if (isMakerCheckerConflict(req.user.id, [request.createdById])) return fail(res, 403, "Maker-checker control: the requester cannot review their own change request.");
+    if (!["APPROVE", "RETURN", "REJECT"].includes(decision) || (decision !== "APPROVE" && notes.length < 8)) return fail(res, 400, "Choose approve, return or reject; return and reject require at least eight characters of notes.");
+    const now = new Date();
+    const result = await prisma.$transaction(async (tx) => {
+      const claim = await tx.configurationChangeRequest.updateMany({
+        where: { id, status: "PENDING_REVIEW" },
+        data: { status: "PROCESSING" },
+      });
+      if (claim.count !== 1) throw new Error("This request has already been claimed or reviewed by another user.");
+      let resultEntityId = null;
+      if (decision === "APPROVE") {
+        const changed = request.action === "CORRECT"
+          ? await createCorrectedConfigurationVersion(tx, request, config, now)
+          : await retireConfigurationVersion(tx, request, config, now);
+        resultEntityId = changed.id;
+      }
+      return tx.configurationChangeRequest.update({ where: { id }, data: {
+        status: decision === "APPROVE" ? "APPROVED" : decision === "RETURN" ? "RETURNED" : "REJECTED",
+        reviewedById: req.user.id, reviewedAt: now, reviewerNotes: notes || null, resultEntityId,
+      } });
+    });
+    await audit(req, `CONFIGURATION_CHANGE_${decision}`, request.entityType, request.entityId, { requestId: id, action: request.action, resultEntityId: result.resultEntityId, notes });
+    await notify(request.createdById, `Configuration change ${result.status.toLowerCase()}`, `Your ${request.action.toLowerCase()} request #${id} for ${request.entityType} #${request.entityId} was ${result.status.toLowerCase()}.${result.resultEntityId ? ` New draft record: #${result.resultEntityId}.` : ""}${notes ? ` Reviewer notes: ${notes}` : ""}`, "CONFIGURATION_CHANGE");
+    res.json(result);
+  } catch (e) { fail(res, 400, e.message || "Could not review configuration change request"); }
+});
+
 
 /* =========================================================
    USERS
@@ -7343,6 +8915,7 @@ app.get(
           records: {
             include: {
               employee: true,
+              adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } },
             },
           },
         },
@@ -7365,7 +8938,9 @@ app.get(
           "Employee PF",
           "Tax",
           "Other Deductions",
-          "Net",
+          "Original Net",
+          "Approved Adjustments",
+          "Adjusted Net",
           "Employer SSF",
           "Employer PF",
           "Status",
@@ -7386,6 +8961,8 @@ app.get(
           r.tax,
           r.otherDeductions,
           r.net,
+          r.adjustments.reduce((sum, item) => sum + Number(item.impactAmount || 0), 0),
+          Math.max(0, Number(r.net) + r.adjustments.reduce((sum, item) => sum + Number(item.impactAmount || 0), 0)),
           r.employerSSF,
           r.employerPF,
           period.status,
@@ -7393,12 +8970,12 @@ app.get(
       }
 
       const csv = rows
-        .map((row) =>
-          row
-            .map((v) => `"${String(v ?? "").replaceAll('"', '""')}"`)
-            .join(","),
-        )
-        .join("\n");
+        .map((row) => row.map((v) => {
+          let value = String(v ?? "");
+          if (/^[\s]*[=+\-@]/.test(value)) value = `'${value}`;
+          return `"${value.replaceAll('"', '""')}"`;
+        }).join(","))
+        .join("\r\n");
 
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
 
@@ -7410,7 +8987,7 @@ app.get(
         )}.csv"`,
       );
 
-      res.send(csv);
+      res.send(`\uFEFF${csv}`);
     } catch (e) {
       console.error(e);
       fail(res, 500, "Could not export payroll");
@@ -7419,269 +8996,10 @@ app.get(
 );
 
 /* =========================================================
-   PERFORMANCE
+   PERFORMANCE MODULE DISABLED
+   The module is removed from navigation, authorization and persistence.
 ========================================================= */
-
-app.get("/api/performance/cycles", auth, anyPermission("PERFORMANCE_VIEW", "PERFORMANCE_MANAGE"), async (_req, res) => {
-  try {
-    res.json(
-      await prisma.performanceCycle.findMany({
-        include: {
-          _count: {
-            select: {
-              goals: true,
-              reviews: true,
-            },
-          },
-        },
-        orderBy: {
-          year: "desc",
-        },
-      }),
-    );
-  } catch {
-    fail(res, 500, "Could not load performance cycles");
-  }
-});
-
-app.post("/api/performance/cycles", auth, permission("PERFORMANCE_MANAGE"), async (req, res) => {
-  try {
-    const x = await prisma.performanceCycle.create({
-      data: {
-        name: req.body.name,
-        year: num(req.body.year),
-        startDate: dateOnly(req.body.startDate),
-        endDate: dateOnly(req.body.endDate),
-        status: PerformanceStatus.OPEN,
-      },
-    });
-
-    await audit(req, "CREATE", "PERFORMANCE_CYCLE", x.id, {
-      name: x.name,
-    });
-
-    res.status(201).json(x);
-  } catch (e) {
-    console.error(e);
-    fail(res, 400, "Could not create performance cycle");
-  }
-});
-
-app.post("/api/performance/goals", auth, permission("PERFORMANCE_MANAGE"), async (req, res) => {
-  try {
-    const x = await prisma.performanceGoal.create({
-      data: {
-        cycleId: num(req.body.cycleId),
-        employeeId: num(req.body.employeeId),
-        title: req.body.title,
-        description: req.body.description || null,
-        weight: num(req.body.weight),
-        target: req.body.target === undefined ? null : num(req.body.target),
-        actual: req.body.actual === undefined ? null : num(req.body.actual),
-      },
-    });
-
-    if (Array.isArray(req.body.kpis)) {
-      for (const k of req.body.kpis) {
-        await prisma.employeeKPI.create({
-          data: {
-            goalId: x.id,
-            employeeId: x.employeeId,
-            name: k.name,
-            weight: num(k.weight),
-          },
-        });
-      }
-    }
-
-    await audit(req, "CREATE", "PERFORMANCE_GOAL", x.id, {
-      employeeId: x.employeeId,
-    });
-
-    res.status(201).json(x);
-  } catch (e) {
-    console.error(e);
-    fail(res, 400, "Could not create goal");
-  }
-});
-
-app.get("/api/performance/me", auth, anyPermission("PERFORMANCE_VIEW", "PERFORMANCE_MANAGE"), async (req, res) => {
-  try {
-    const u = await prisma.user.findUnique({
-      where: {
-        id: req.user.id,
-      },
-      select: {
-        employeeId: true,
-      },
-    });
-
-    if (!u.employeeId) {
-      return res.json({
-        goals: [],
-        reviews: [],
-      });
-    }
-
-    const [goals, reviews, avg] = await Promise.all([
-      prisma.performanceGoal.findMany({
-        where: {
-          employeeId: u.employeeId,
-        },
-        include: {
-          kpis: true,
-          cycle: true,
-        },
-        orderBy: {
-          id: "desc",
-        },
-      }),
-
-      prisma.performanceReview.findMany({
-        where: {
-          employeeId: u.employeeId,
-        },
-        include: {
-          cycle: true,
-        },
-        orderBy: {
-          id: "desc",
-        },
-      }),
-
-      prisma.performanceReview.aggregate({
-        _avg: {
-          finalScore: true,
-        },
-        where: {
-          employeeId: u.employeeId,
-          finalScore: {
-            not: null,
-          },
-        },
-      }),
-    ]);
-
-    res.json({
-      goals,
-      reviews,
-      average: num(avg._avg.finalScore),
-    });
-  } catch {
-    fail(res, 500, "Could not load performance");
-  }
-});
-
-app.post("/api/performance/reviews", auth, anyPermission("PERFORMANCE_VIEW", "PERFORMANCE_MANAGE"), async (req, res) => {
-  try {
-    let employeeId = num(req.body.employeeId);
-    const canManagePerformance = await hasPermission(req.user.id, req.user.role, "PERFORMANCE_MANAGE");
-    if (!canManagePerformance || !req.body.employeeId) {
-      const u = await prisma.user.findUnique({ where: { id: req.user.id }, select: { employeeId: true } });
-      employeeId = u?.employeeId;
-    }
-
-    if (!employeeId) {
-      return fail(res, 400, "Employee required");
-    }
-
-    const x = await prisma.performanceReview.upsert({
-      where: {
-        cycleId_employeeId: {
-          cycleId: num(req.body.cycleId),
-          employeeId,
-        },
-      },
-      update: {
-        selfComment: req.body.selfComment,
-        selfRating:
-          req.body.selfRating === undefined
-            ? undefined
-            : num(req.body.selfRating),
-      },
-      create: {
-        cycleId: num(req.body.cycleId),
-        employeeId,
-        selfComment: req.body.selfComment || null,
-        selfRating:
-          req.body.selfRating === undefined ? null : num(req.body.selfRating),
-      },
-    });
-
-    await audit(req, "SAVE", "PERFORMANCE_REVIEW", x.id, {
-      employeeId,
-    });
-
-    res.json(x);
-  } catch (e) {
-    console.error(e);
-    fail(res, 400, "Could not save review");
-  }
-});
-
-app.patch(
-  "/api/performance/reviews/:id",
-  auth,
-  permission("PERFORMANCE_MANAGE"),
-  async (req, res) => {
-    try {
-      const r = await prisma.performanceReview.findUnique({
-        where: {
-          id: num(req.params.id),
-        },
-        include: {
-          employee: true,
-        },
-      });
-
-      if (!r) {
-        return fail(res, 404, "Review not found");
-      }
-
-      const score =
-        req.body.finalScore === undefined ? null : num(req.body.finalScore);
-
-      const grade =
-        score === null
-          ? null
-          : score >= 90
-            ? "OUTSTANDING"
-            : score >= 80
-              ? "EXCELLENT"
-              : score >= 70
-                ? "GOOD"
-                : score >= 60
-                  ? "SATISFACTORY"
-                  : "NEEDS IMPROVEMENT";
-
-      const x = await prisma.performanceReview.update({
-        where: {
-          id: r.id,
-        },
-        data: {
-          managerComment: req.body.managerComment,
-          managerRating:
-            req.body.managerRating === undefined
-              ? undefined
-              : num(req.body.managerRating),
-          finalScore: score,
-          grade,
-          completedAt: score === null ? null : new Date(),
-        },
-      });
-
-      await audit(req, "COMPLETE", "PERFORMANCE_REVIEW", r.id, {
-        score,
-        grade,
-      });
-
-      res.json(x);
-    } catch (e) {
-      console.error(e);
-      fail(res, 400, "Could not update review");
-    }
-  },
-);
+app.use("/api/performance", auth, (_req, res) => fail(res, 410, "The Performance module has been retired."));
 
 /* =========================================================
    REPORTS / CONCERNS
@@ -7700,21 +9018,147 @@ app.get("/api/reports/assignees", auth, permission("REPORT_ASSIGN"), async (_req
   }
 });
 
+function applyReportQueryFilters(where, query) {
+  const status = String(query.status || "").trim().toUpperCase();
+  const priority = String(query.priority || "").trim().toUpperCase();
+  const category = String(query.category || "").trim();
+  if (status) where.status = status;
+  if (priority) where.priority = priority;
+  if (category) where.category = { equals: category, mode: "insensitive" };
+  if (query.assignedToId !== undefined && query.assignedToId !== "") {
+    const assignedToId = num(query.assignedToId);
+    if (!Number.isInteger(assignedToId) || assignedToId <= 0) throw new Error("Assigned user filter must be a positive user ID");
+    where.assignedToId = assignedToId;
+  }
+  const dateFilter = {};
+  if (query.from) {
+    const parsed = parseStrictDate(query.from, "From date");
+    if (!parsed.valid) throw new Error(parsed.message);
+    dateFilter.gte = dateOnly(query.from);
+  }
+  if (query.to) {
+    const parsed = parseStrictDate(query.to, "To date");
+    if (!parsed.valid) throw new Error(parsed.message);
+    const end = dateOnly(query.to);
+    end.setDate(end.getDate() + 1);
+    dateFilter.lt = end;
+  }
+  if (Object.keys(dateFilter).length) where.createdAt = dateFilter;
+  return where;
+}
+
+app.get("/api/admin/email/status", auth, permission("SECURITY_SETTINGS_MANAGE"), async (_req, res) => {
+  res.json({ configured: Boolean(process.env.SMTP_HOST && (process.env.SMTP_FROM || process.env.SMTP_USER)), host: process.env.SMTP_HOST || null, port: Number(process.env.SMTP_PORT || 587), secure: String(process.env.SMTP_SECURE || "false") === "true", senderConfigured: Boolean(process.env.SMTP_FROM || process.env.SMTP_USER), authenticationConfigured: Boolean(process.env.SMTP_USER && process.env.SMTP_PASSWORD), deliveryModel: "database-claimed at-least-once delivery; stable Message-ID per notification" });
+});
+app.post("/api/admin/email/test", auth, permission("SECURITY_SETTINGS_MANAGE"), async (req, res) => {
+  try {
+    if (!process.env.SMTP_HOST) return fail(res, 409, "SMTP_HOST is not configured in the backend environment");
+    await verifySmtpConnection();
+    const to = req.user.email;
+    await sendSecurityEmail({ to, subject: "PayrollPro SMTP test", html: `<div style="font-family:Arial,sans-serif"><h2>PayrollPro SMTP test successful</h2><p>This message confirms that the configured SMTP transport accepted a test email for ${String(to).replace(/[&<>"']/g, "") }.</p><p>This test does not guarantee delivery to the recipient inbox; check spam/quarantine and provider logs.</p></div>` });
+    await audit(req, "SMTP_TEST_EMAIL_SENT", "EMAIL_CONFIGURATION", req.user.id, { recipient: to });
+    res.json({ success: true, recipient: to, message: "SMTP connection verified and test message accepted by the configured SMTP server" });
+  } catch (e) { console.error("SMTP test failed:", e.message); fail(res, 502, e.message || "SMTP test failed"); }
+});
+
+const REPORT_BUILDER_FIELDS = {
+  payroll: ["employeeCode", "employeeName", "department", "branch", "period", "status", "gross", "tax", "employeeSSF", "employeePF", "otherDeductions", "approvedAdjustments", "adjustedNet"],
+  employees: ["employeeCode", "employeeName", "email", "department", "branch", "designation", "status", "joiningDate"],
+  payments: ["employeeCode", "employeeName", "period", "paymentDate", "amount", "method", "status", "transactionRef"],
+  deductions: ["employeeCode", "employeeName", "period", "deductionName", "amount", "ruleCode"],
+};
+const REPORT_FIELD_LABELS = { employeeCode: "Employee Code", employeeName: "Employee Name", department: "Department", branch: "Branch", period: "Payroll Period", status: "Status", gross: "Gross Pay", tax: "Income Tax", employeeSSF: "Employee SSF", employeePF: "Employee EPF/PF", otherDeductions: "Other Deductions", approvedAdjustments: "Approved Adjustments", adjustedNet: "Adjusted Net Pay", email: "Email", designation: "Designation", joiningDate: "Joining Date", paymentDate: "Payment Date", amount: "Amount", method: "Payment Method", transactionRef: "Transaction Reference", deductionName: "Deduction", ruleCode: "Rule Code" };
+app.get("/api/reports/builder/metadata", auth, anyPermission("ANALYTICS_VIEW", "REPORT_EXPORT"), async (_req, res) => {
+  res.json({ datasets: Object.entries(REPORT_BUILDER_FIELDS).map(([id, fields]) => ({ id, label: ({ payroll: "Payroll Register", employees: "Employee Directory", payments: "Payment Register", deductions: "Employee Deductions" })[id], fields: fields.map((key) => ({ key, label: REPORT_FIELD_LABELS[key] || key })) })), formats: ["csv", "xlsx", "pdf"], maxRows: 5000 });
+});
+app.post("/api/reports/builder/export", auth, permission("REPORT_EXPORT"), async (req, res) => {
+  try {
+    const dataset = String(req.body.dataset || "payroll").toLowerCase();
+    const allowed = REPORT_BUILDER_FIELDS[dataset];
+    if (!allowed) return fail(res, 400, "Choose a supported report dataset");
+    if (dataset === "employees" && !(await hasPermission(req.user.id, req.user.role, "EMPLOYEE_VIEW"))) return fail(res, 403, "Employee directory export permission is required");
+    const format = String(req.body.format || "xlsx").toLowerCase();
+    if (!["csv", "xlsx", "pdf"].includes(format)) return fail(res, 400, "Choose CSV, Excel or PDF format");
+    const columns = Array.isArray(req.body.columns) && req.body.columns.length ? req.body.columns : allowed;
+    if (!columns.every((column) => allowed.includes(column))) return fail(res, 400, "The report contains an unsupported column");
+    const search = String(req.body.search || "").trim().toLowerCase();
+    const periodFrom = String(req.body.periodFrom || "").trim(), periodTo = String(req.body.periodTo || "").trim();
+    const validPeriod = (value) => !value || /^20\d{2}-(0[1-9]|1[0-2])$/.test(value);
+    if (!validPeriod(periodFrom) || !validPeriod(periodTo) || (periodFrom && periodTo && periodFrom > periodTo)) return fail(res, 400, "Use a valid payroll period range (YYYY-MM)");
+    const payrollScope = buildPayrollRecordWhere({ role: req.user.role, employeeId: req.user.employeeId });
+    const staff = req.user.role !== Role.EMPLOYEE;
+    let rows = [];
+    if (dataset === "payroll") {
+      const records = await prisma.payrollRecord.findMany({ where: { ...payrollScope, ...(req.body.status ? { period: { is: { status: String(req.body.status) } } } : {}) }, include: { employee: { include: { department: true, branch: true } }, period: true, adjustments: { where: { status: "APPROVED" }, select: { impactAmount: true } } }, orderBy: [{ period: { year: "desc" } }, { period: { month: "desc" } }], take: 5000 });
+      rows = records.map((r) => ({ employeeCode: r.employee.employeeCode, employeeName: `${r.employee.firstName} ${r.employee.lastName}`, department: r.employee.department?.name || "", branch: r.employee.branch?.name || "", period: `${r.period.year}-${String(r.period.month).padStart(2,"0")}`, status: r.period.status, gross: Number(r.gross), tax: Number(r.tax), employeeSSF: Number(r.employeeSSF), employeePF: Number(r.employeePF), otherDeductions: Number(r.otherDeductions), approvedAdjustments: r.adjustments.reduce((sum,x) => sum + Number(x.impactAmount || 0),0), adjustedNet: Math.max(0, Number(r.net) + r.adjustments.reduce((sum,x) => sum + Number(x.impactAmount || 0),0)) }));
+    } else if (dataset === "employees") {
+      const employees = await prisma.employee.findMany({ where: staff ? {} : { id: req.user.employeeId || -1 }, include: { department: true, branch: true, designation: true }, orderBy: { employeeCode: "asc" }, take: 5000 });
+      rows = employees.map((e) => ({ employeeCode: e.employeeCode, employeeName: `${e.firstName} ${e.lastName}`, email: e.email, department: e.department?.name || "", branch: e.branch?.name || "", designation: e.designation?.title || "", status: e.status, joiningDate: e.joiningDate.toISOString().slice(0,10) }));
+    } else if (dataset === "payments") {
+      const payments = await prisma.paymentRecord.findMany({ where: staff ? {} : { payrollRecord: { employeeId: req.user.employeeId || -1 } }, include: { payrollRecord: { include: { employee: true, period: true } } }, orderBy: { paymentDate: "desc" }, take: 5000 });
+      rows = payments.map((p) => ({ employeeCode: p.payrollRecord.employee.employeeCode, employeeName: `${p.payrollRecord.employee.firstName} ${p.payrollRecord.employee.lastName}`, period: `${p.payrollRecord.period.year}-${String(p.payrollRecord.period.month).padStart(2,"0")}`, paymentDate: p.paymentDate.toISOString().slice(0,10), amount: Number(p.amount), method: p.method, status: p.status, transactionRef: p.transactionRef || "" }));
+    } else {
+      const lines = await prisma.payrollRecordDeduction.findMany({ where: staff ? {} : { payrollRecord: { employeeId: req.user.employeeId || -1 } }, include: { rule: true, payrollRecord: { include: { employee: true, period: true } } }, orderBy: { createdAt: "desc" }, take: 5000 });
+      rows = lines.map((line) => ({ employeeCode: line.payrollRecord.employee.employeeCode, employeeName: `${line.payrollRecord.employee.firstName} ${line.payrollRecord.employee.lastName}`, period: `${line.payrollRecord.period.year}-${String(line.payrollRecord.period.month).padStart(2,"0")}`, deductionName: line.name, amount: Number(line.amount), ruleCode: line.recoveryAdjustmentId ? `RECOVERY-${line.recoveryAdjustmentId}` : (line.rule?.code || "Historical") }));
+    }
+    rows = rows.filter((row) => (!periodFrom || !row.period || row.period >= periodFrom) && (!periodTo || !row.period || row.period <= periodTo) && (!req.body.branch || row.branch === String(req.body.branch)) && (!req.body.department || row.department === String(req.body.department)) && (!search || Object.values(row).some((value) => String(value ?? "").toLowerCase().includes(search))));
+    const headers = columns.map((key) => REPORT_FIELD_LABELS[key] || key);
+    const values = rows.map((row) => columns.map((key) => row[key] ?? ""));
+    const filename = `payrollpro-${dataset}-report-${new Date().toISOString().slice(0,10)}`;
+    if (format === "csv") {
+      const safe = (value) => { let v = String(value ?? ""); if (/^[\s]*[=+\-@]/.test(v)) v = `'${v}`; return `"${v.replace(/"/g,'""')}"`; };
+      res.setHeader("Content-Type", "text/csv; charset=utf-8"); res.setHeader("Content-Disposition", `attachment; filename="${filename}.csv"`); return res.send(`\uFEFF${[headers.map(safe).join(","), ...values.map((r) => r.map(safe).join(","))].join("\r\n")}`);
+    }
+    if (format === "xlsx") {
+      const workbook = buildXlsx({ headers, rows: values, sheetName: `${dataset} report` });
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"); res.setHeader("Content-Disposition", `attachment; filename="${filename}.xlsx"`); return res.send(workbook);
+    }
+    if (values.length > 1500) return fail(res, 400, "PDF exports are limited to 1,500 rows. Use Excel for larger reports.");
+    res.setHeader("Content-Type", "application/pdf"); res.setHeader("Content-Disposition", `attachment; filename="${filename}.pdf"`);
+    const doc = new PDFDocument({ size: "A4", layout: "landscape", margin: 28 }); doc.pipe(res); doc.fontSize(15).text(`PayrollPro ${dataset} report`, { continued: false }); doc.moveDown(0.3).fontSize(7).text(`Generated ${new Date().toISOString()} · ${values.length} rows`); doc.moveDown();
+    const line = (row) => row.map((v) => String(v ?? "").replace(/\s+/g," ").slice(0, 34)).join("  |  ");
+    doc.font("Helvetica-Bold").fontSize(7).text(line(headers), { continued: false }); doc.moveDown(0.25); doc.font("Helvetica");
+    for (const row of values) { if (doc.y > 540) doc.addPage(); doc.fontSize(6.5).text(line(row), { continued: false }); }
+    doc.end();
+  } catch (e) { console.error("Report builder export:", e); if (!res.headersSent) fail(res, 400, e.message || "Could not export report"); else res.end(); }
+});
+
+app.get("/api/reports/concerns/export.csv", auth, permission("REPORT_EXPORT"), async (req, res) => {
+  try {
+    const canViewAllReports = await hasPermission(req.user.id, req.user.role, "REPORT_VIEW_ALL");
+    const hasAssignedAccess = await hasPermission(req.user.id, req.user.role, "REPORT_VIEW_ASSIGNED") || await hasPermission(req.user.id, req.user.role, "REPORT_UPDATE") || await hasPermission(req.user.id, req.user.role, "REPORT_ASSIGN") || await hasPermission(req.user.id, req.user.role, "REPORT_RESOLVE") || await hasPermission(req.user.id, req.user.role, "REPORT_CLOSE");
+    const where = applyReportQueryFilters(buildReportWhere({ role: req.user.role, userId: req.user.id, canViewAllReports, hasAssignedAccess, query: req.query.q }), req.query);
+    const rows = await prisma.report.findMany({ where, include: { reporter: { select: { email: true } }, assignedTo: { select: { email: true } } }, orderBy: { createdAt: "desc" }, take: 5000 });
+    const fields = ["reportCode", "category", "subject", "priority", "status", "reporterEmail", "assignedToEmail", "createdAt", "updatedAt", "isConfidential"];
+    const escapeCsv = (value) => {
+      let text = String(value ?? "");
+      if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
+      return `"${text.replace(/"/g, '""')}"`;
+    };
+    const lines = [fields.join(","), ...rows.map((row) => [row.reportCode, row.category, row.subject, row.priority, row.status, row.reporter?.email, row.assignedTo?.email, row.createdAt.toISOString(), row.updatedAt.toISOString(), row.isConfidential].map(escapeCsv).join(","))];
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="payrollpro-concerns.csv"');
+    res.send(`\uFEFF${lines.join("\r\n")}`);
+  } catch (e) { fail(res, 400, e.message || "Could not export concerns"); }
+});
+
 app.get("/api/reports/concerns", auth, anyPermission("REPORT_CREATE", "REPORT_VIEW_OWN", "REPORT_VIEW_ASSIGNED", "REPORT_VIEW_ALL", "REPORT_COMMENT", "REPORT_UPDATE", "REPORT_ASSIGN", "REPORT_RESOLVE", "REPORT_CLOSE"), async (req, res) => {
   try {
     const q = String(req.query.q || "").trim();
 
     const canViewAllReports = await hasPermission(req.user.id, req.user.role, "REPORT_VIEW_ALL");
     const hasAssignedAccess = await hasPermission(req.user.id, req.user.role, "REPORT_VIEW_ASSIGNED") || await hasPermission(req.user.id, req.user.role, "REPORT_UPDATE") || await hasPermission(req.user.id, req.user.role, "REPORT_ASSIGN") || await hasPermission(req.user.id, req.user.role, "REPORT_RESOLVE") || await hasPermission(req.user.id, req.user.role, "REPORT_CLOSE");
-    const where = buildReportWhere({
+    const where = applyReportQueryFilters(buildReportWhere({
       role: req.user.role,
       userId: req.user.id,
       canViewAllReports,
       hasAssignedAccess,
       query: q,
-    });
+    }), req.query);
+    const page = Math.max(1, Math.min(10000, num(req.query.page) || 1));
+    const pageSize = Math.max(1, Math.min(200, num(req.query.pageSize) || 100));
 
-    const rows = await prisma.report.findMany({
+    const [rows, total] = await Promise.all([prisma.report.findMany({
       where,
       include: {
         reporter: {
@@ -7756,12 +9200,13 @@ app.get("/api/reports/concerns", auth, anyPermission("REPORT_CREATE", "REPORT_VI
       orderBy: {
         createdAt: "desc",
       },
-      take: 200,
-    });
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }), prisma.report.count({ where })]);
 
-    res.json(rows);
-  } catch {
-    fail(res, 500, "Could not load reports");
+    res.json({ rows, page, pageSize, total, totalPages: Math.ceil(total / pageSize) });
+  } catch (e) {
+    fail(res, 400, e.message || "Could not load reports");
   }
 });
 
@@ -7964,6 +9409,7 @@ app.patch(
       if (["RESOLVED", "REJECTED"].includes(requestedStatus) && !canResolve) return fail(res, 403, "Only an authorized HR reviewer or Admin may resolve or reject a report");
       if (requestedStatus === "CLOSED" && !canClose) return fail(res, 403, "Only an authorized HR reviewer or Admin may close a report");
       if (["RESOLVED", "REJECTED", "CLOSED"].includes(requestedStatus || "") && reason.length < 5) return fail(res, 400, "Provide a documented reason before finalizing this report");
+      if (requestedStatus && requestedStatus !== before.status && reason.length < 5) return fail(res, 400, "Add an investigation note of at least five characters for every workflow status change.");
       if (req.body.assignedToId !== undefined && (!reviewRole || !(await hasPermission(req.user.id, req.user.role, "REPORT_ASSIGN")))) return fail(res, 403, "Only authorized HR reviewers and Admin may assign reports");
       if (req.body.assignedToId !== undefined && (req.body.assignedToId ? num(req.body.assignedToId) : null) !== before.assignedToId && String(req.body.assignmentReason || req.body.message || "").trim().length < 5) return fail(res, 400, "Provide a reason of at least 5 characters for every assignment change");
       if (req.body.assignedToId) {
@@ -8191,6 +9637,10 @@ app.put("/api/employees/:id/tax-profile", auth, async (req, res) => {
     if (!employee) return fail(res, 404, "Employee not found");
     const taxYear = String(req.body.taxYear || "").trim();
     if (!/^20\d{2}\/\d{2}$/.test(taxYear)) return fail(res, 400, "Enter the Nepali fiscal year in YYYY/YY format, e.g. 2083/84.");
+    const taxCategory = String(req.body.taxCategory || "GENERAL").trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,40}$/.test(taxCategory)) return fail(res, 400, "Tax category must be a valid category code.");
+    const approvedCategory = await prisma.taxBracket.findFirst({ where: { fiscalYear: taxYear, taxCategory, isActive: true, isVerified: true }, select: { id: true } });
+    if (!approvedCategory) return fail(res, 400, "This tax category has no active, verified schedule for the selected fiscal year. Ask HR/Admin to verify the correct schedule first.");
     const panNumber = String(req.body.panNumber || "").trim();
     if (panNumber && !validateNepalPan(panNumber)) return fail(res, 400, "Nepal PAN must contain exactly 9 digits.");
     if (panNumber) {
@@ -8204,8 +9654,8 @@ app.put("/api/employees/:id/tax-profile", auth, async (req, res) => {
     const existing = await prisma.employeeTaxProfile.findUnique({ where: { employeeId_taxYear: { employeeId, taxYear } } });
     const profile = await prisma.employeeTaxProfile.upsert({
       where: { employeeId_taxYear: { employeeId, taxYear } },
-      update: { panNumber: panNumber || null, taxYear, previousTaxableIncome, previousTaxWithheld, declarationNotes: String(req.body.declarationNotes || "").trim() || null, status: TaxProfileStatus.PENDING, reviewReason: null, verifiedById: null, verifiedAt: null },
-      create: { employeeId, panNumber: panNumber || null, taxYear, previousTaxableIncome, previousTaxWithheld, declarationNotes: String(req.body.declarationNotes || "").trim() || null, status: TaxProfileStatus.PENDING },
+      update: { panNumber: panNumber || null, taxYear, taxCategory, previousTaxableIncome, previousTaxWithheld, declarationNotes: String(req.body.declarationNotes || "").trim() || null, status: TaxProfileStatus.PENDING, reviewReason: null, verifiedById: null, verifiedAt: null },
+      create: { employeeId, panNumber: panNumber || null, taxYear, taxCategory, previousTaxableIncome, previousTaxWithheld, declarationNotes: String(req.body.declarationNotes || "").trim() || null, status: TaxProfileStatus.PENDING },
     });
     await audit(req, existing ? "EMPLOYEE_TAX_PROFILE_UPDATED" : "EMPLOYEE_TAX_PROFILE_SUBMITTED", "EMPLOYEE_TAX_PROFILE", profile.id, { employeeId, taxYear, status: profile.status });
     if (own) {
@@ -8997,7 +10447,12 @@ app.post(
           throw new Error("End date cannot be before start date");
         }
 
-        const calculatedDays = daysBetween(proposedStart, proposedEnd);
+        const today = dateOnly(`${nepalClockParts().date}T00:00:00`);
+        const horizonMonth = new Date(today.getFullYear(), today.getMonth() + 6, 1);
+        const horizonLastDay = new Date(horizonMonth.getFullYear(), horizonMonth.getMonth() + 1, 0).getDate();
+        const latestAllowed = new Date(horizonMonth.getFullYear(), horizonMonth.getMonth(), Math.min(today.getDate(), horizonLastDay));
+        if (proposedStart > latestAllowed || proposedEnd > latestAllowed) throw new Error("Leave can be requested no more than six months in advance.");
+        const calculatedDays = await calculateLeaveWorkingDays(row.employeeId, proposedStart, proposedEnd);
 
         const proposedDays =
           req.body.days !== undefined ? Number(req.body.days) : calculatedDays;
@@ -9701,24 +11156,6 @@ if (process.env.NODE_ENV !== "test") {
   const server = app.listen(port, () =>
     console.log(`PayrollPro API running on http://localhost:${port}`),
   );
-
-  // Daily official-source change detection. It only creates review suggestions;
-  // it never parses or activates numerical tax/statutory rates automatically.
-  const checkOfficialComplianceSources = async () => {
-    try {
-      await bootstrapComplianceSources();
-      const sources = await prisma.complianceRateSource.findMany({ where: { isActive: true, OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lt: new Date(Date.now() - 24 * 60 * 60 * 1000) } }] } });
-      for (const source of sources) {
-        const result = await checkOfficialComplianceSource(source);
-        if (!result.checked) console.warn(`Compliance source check failed for ${source.url}: ${result.error}`);
-      }
-    } catch (error) { console.warn(`Compliance source monitor unavailable: ${error.message}`); }
-  };
-  const complianceMonitorTimer = setTimeout(() => {
-    checkOfficialComplianceSources();
-    setInterval(checkOfficialComplianceSources, 24 * 60 * 60 * 1000).unref?.();
-  }, 15000);
-  complianceMonitorTimer.unref?.();
 
   const shutdown = async (signal) => {
     console.log(`${signal}: shutting down`);

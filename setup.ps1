@@ -1,28 +1,46 @@
+param(
+  [switch]$DeployMigrations
+)
+
 $ErrorActionPreference = 'Stop'
-Write-Host 'PayrollPro setup' -ForegroundColor Cyan
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+Write-Host 'PayrollPro setup and validation' -ForegroundColor Cyan
+Write-Host "Project: $ProjectRoot"
+Write-Host "Node: $(node --version)"
+Write-Host "npm : $(npm --version)"
 
-$node = node --version
-$npm = npm --version
-Write-Host "Node: $node"
-Write-Host "npm : $npm"
+$backendEnv = Join-Path $ProjectRoot 'backend/.env'
+$frontendEnv = Join-Path $ProjectRoot 'frontend/.env'
+if (-not (Test-Path $backendEnv)) {
+  Copy-Item (Join-Path $ProjectRoot 'backend/.env.example') $backendEnv
+  Write-Host 'Created backend/.env. Set DATABASE_URL, JWT_SECRET and SMTP settings before running.' -ForegroundColor Yellow
+}
+if (-not (Test-Path $frontendEnv)) {
+  Copy-Item (Join-Path $ProjectRoot 'frontend/.env.example') $frontendEnv
+}
 
-if (-not (Test-Path 'backend/.env')) { Copy-Item 'backend/.env.example' 'backend/.env'; Write-Host 'Created backend/.env — edit DATABASE_URL and JWT_SECRET.' -ForegroundColor Yellow }
-if (-not (Test-Path 'frontend/.env')) { Copy-Item 'frontend/.env.example' 'frontend/.env' }
+Push-Location (Join-Path $ProjectRoot 'backend')
+try {
+  npm ci
+  npx prisma validate
+  npx prisma generate
+  if ($DeployMigrations) {
+    Write-Host 'WARNING: Back up PostgreSQL and test this migration chain against a disposable database first.' -ForegroundColor Yellow
+    $confirmation = Read-Host 'Type DEPLOY to apply committed migrations to DATABASE_URL'
+    if ($confirmation -eq 'DEPLOY') { npx prisma migrate deploy }
+    else { Write-Host 'Migration deployment skipped.' -ForegroundColor Yellow }
+  }
+  npm test
+} finally { Pop-Location }
 
-Push-Location backend
-npm install
-npx prisma generate
-npx prisma migrate deploy
-npm run seed
-npm test
-Pop-Location
-
-Push-Location frontend
-npm install
-npm run build
-Pop-Location
+Push-Location (Join-Path $ProjectRoot 'frontend')
+try {
+  npm ci
+  npm run build
+} finally { Pop-Location }
 
 Write-Host ''
-Write-Host 'Setup completed.' -ForegroundColor Green
+Write-Host 'Dependency, schema and build checks completed.' -ForegroundColor Green
+Write-Host 'No seed script was run. Do not seed a database containing company data.' -ForegroundColor Yellow
 Write-Host 'Start backend:  cd backend; npm run dev'
 Write-Host 'Start frontend: cd frontend; npm run dev'

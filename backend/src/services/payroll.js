@@ -7,6 +7,85 @@ export function round2(value) {
   return Math.round((decimal(value) + Number.EPSILON) * 100) / 100;
 }
 
+export function validateProgressiveTaxBrackets(brackets = []) {
+  if (!Array.isArray(brackets) || brackets.length === 0) {
+    return { valid: false, reason: "No verified tax bands are configured." };
+  }
+
+  const sorted = brackets
+    .map((bracket) => ({
+      lowerBound: Number(bracket.lowerBound),
+      upperBound: bracket.upperBound == null ? null : Number(bracket.upperBound),
+    }))
+    .sort((a, b) => a.lowerBound - b.lowerBound);
+
+  if (sorted.some((band) => !Number.isFinite(band.lowerBound) || band.lowerBound < 0 || (band.upperBound !== null && (!Number.isFinite(band.upperBound) || band.upperBound <= band.lowerBound)))) {
+    return { valid: false, reason: "A tax band has invalid lower or upper bounds." };
+  }
+
+  if (Math.abs(sorted[0].lowerBound) > 0.005) {
+    return { valid: false, reason: "The tax schedule must start at NPR 0.00. Add the applicable lower bands, including a zero-rate band when the law provides a tax-free threshold." };
+  }
+
+  for (let index = 0; index < sorted.length; index += 1) {
+    const current = sorted[index];
+    const isLast = index === sorted.length - 1;
+
+    if (!isLast && current.upperBound === null) {
+      return { valid: false, reason: "Only the highest tax band may have an open-ended upper limit." };
+    }
+
+    if (isLast && current.upperBound !== null) {
+      return { valid: false, reason: "The highest tax band must cover income above its lower limit (open-ended upper limit)." };
+    }
+
+    if (!isLast && Math.abs(current.upperBound - sorted[index + 1].lowerBound) > 0.005) {
+      return {
+        valid: false,
+        reason: current.upperBound < sorted[index + 1].lowerBound
+          ? "The tax schedule contains a gap between adjacent bands. Correct the bounds before processing payroll."
+          : "The tax schedule contains overlapping adjacent bands. Correct the bounds before processing payroll.",
+      };
+    }
+  }
+
+  return { valid: true, reason: null };
+}
+
+
+export function taxEligibilityGroupsConflict(left = {}, right = {}) {
+  const lg = String(left.genderCriteria || "ANY").toUpperCase();
+  const rg = String(right.genderCriteria || "ANY").toUpperCase();
+  const lm = String(left.maritalStatusCriteria || "ANY").toUpperCase();
+  const rm = String(right.maritalStatusCriteria || "ANY").toUpperCase();
+  const genderOverlap = lg === "ANY" || rg === "ANY" || lg === rg || (lg === "OTHER" && rg === "OTHER");
+  const maritalOverlap = lm === "ANY" || rm === "ANY" || lm === rm || (lm === "OTHER" && rm === "OTHER");
+  const leftSpecificity = (lg === "ANY" ? 0 : 1) + (lm === "ANY" ? 0 : 1);
+  const rightSpecificity = (rg === "ANY" ? 0 : 1) + (rm === "ANY" ? 0 : 1);
+  return genderOverlap && maritalOverlap && leftSpecificity === rightSpecificity;
+}
+
+export function selectTaxBracketsForEmployee(brackets = [], taxCategory = "GENERAL", gender = "", maritalStatus = "") {
+  const category = String(taxCategory || "GENERAL").toUpperCase();
+  const employeeGender = String(gender || "").trim().toUpperCase();
+  const employeeMarital = String(maritalStatus || "").trim().toUpperCase();
+  const candidates = brackets.filter((row) => {
+    if (String(row.taxCategory || "GENERAL").toUpperCase() !== category) return false;
+    const g = String(row.genderCriteria || "ANY").toUpperCase();
+    const m = String(row.maritalStatusCriteria || "ANY").toUpperCase();
+    const genderMatches = g === "ANY" || g === employeeGender || (g === "OTHER" && ["OTHER", "PREFER NOT TO SAY"].includes(employeeGender));
+    const maritalMatches = m === "ANY" || m === employeeMarital || (m === "OTHER" && ["DIVORCED", "WIDOWED", "OTHER"].includes(employeeMarital));
+    return genderMatches && maritalMatches;
+  });
+  if (!candidates.length) return [];
+  const specificity = (row) => (String(row.genderCriteria || "ANY").toUpperCase() === "ANY" ? 0 : 1) + (String(row.maritalStatusCriteria || "ANY").toUpperCase() === "ANY" ? 0 : 1);
+  const best = Math.max(...candidates.map(specificity));
+  const selected = candidates.filter((row) => specificity(row) === best);
+  const groups = new Set(selected.map((row) => `${row.genderCriteria || "ANY"}:${row.maritalStatusCriteria || "ANY"}:${row.scheduleVersion || 1}`));
+  if (groups.size > 1) throw new Error("More than one tax schedule matches this employee's gender and marital-status eligibility. Resolve the conflicting verified schedules before payroll.");
+  return selected;
+}
+
 export function calculateProgressiveTax(taxableIncome, brackets = []) {
   const income = Math.max(0, decimal(taxableIncome));
 
@@ -249,7 +328,7 @@ export function calculatePayroll({
   const unpaidLeaveDeduction =
     divisor > 0
       ? round2(
-          (basic / divisor) *
+          ((basic + allowances) / divisor) *
             unpaidDays,
         )
       : 0;

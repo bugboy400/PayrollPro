@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
+import { useAuth } from '../../contexts/AuthContext';
 
 export default function CompanyPage() {
+  const { hasPermission, hasRole } = useAuth();
+  const canManage = hasRole('ADMIN') || hasPermission('COMPANY_SETTINGS_MANAGE');
   const [form, setForm] = useState({});
   const logoSrc = form.logoUrl ? (form.logoUrl.startsWith('http') ? form.logoUrl : `${String(api.defaults.baseURL || '/api').replace(/\/api\/?$/, '')}${form.logoUrl}`) : null;
   const [loading, setLoading] = useState(true);
@@ -22,7 +25,9 @@ export default function CompanyPage() {
     e.preventDefault();
     setSaving(true);
     try {
-      const { data } = await api.patch('/company', form);
+      const payload = { ...form };
+      for (const key of ['salaryBasis', 'payFrequency', 'enableOvertime', 'enableIncomeTax', 'enableSSF', 'enableEPF', 'enableOtherDeductions', 'enableOtherEmployerContributions']) delete payload[key];
+      const { data } = await api.patch('/company', payload);
       setForm(data);
       window.dispatchEvent(new Event('payrollpro:company-updated'));
       toast.success('Company profile updated');
@@ -46,6 +51,7 @@ export default function CompanyPage() {
       <div>
         <h1 className="text-2xl font-bold">Company Profile</h1>
         <p className="text-sm text-slate-500">Used on payslips, reports and branding</p>
+        {!canManage && <p className="mt-2 rounded-lg border bg-slate-50 p-3 text-sm text-slate-600">Read-only access. Only users with company-settings permission can change company identity and fiscal-year details. Payroll calculation policy is managed in Payroll Setup.</p>}
       </div>
 
       <form onSubmit={save} className="card space-y-4">
@@ -65,65 +71,32 @@ export default function CompanyPage() {
           ].map(([key, label]) => (
             <div key={key}>
               <label className="label">{label}</label>
-              <input className="input" value={form[key] || ''} onChange={set(key)} />
+              <input className="input" value={form[key] || ''} onChange={set(key)} readOnly={!canManage} disabled={!canManage} />
             </div>
           ))}
           <div>
             <label className="label">Tax year starts in</label>
-            <select className="input" value={form.taxYearStartMonth || 7} onChange={set('taxYearStartMonth')}>
+            <select className="input" value={form.taxYearStartMonth || 7} onChange={set('taxYearStartMonth')} disabled={!canManage}>
               {['January','February','March','April','May','June','July','August','September','October','November','December'].map((month, index) => <option key={month} value={index + 1}>{month}</option>)}
             </select>
             <p className="mt-1 text-xs text-slate-500">Used for year-to-date income tax withholding. Nepal's usual tax year starts in July.</p>
           </div>
-          <div className="sm:col-span-2 mt-2 border-t border-slate-200 pt-4">
-            <h2 className="font-semibold">Payroll policy</h2>
-            <p className="mt-1 text-xs text-slate-500">These settings control new payroll calculations. Existing processed payroll records retain their calculation snapshots.</p>
-          </div>
-          <div>
-            <label className="label">Default salary basis</label>
-            <select className="input" value={form.salaryBasis || 'MONTHLY'} onChange={set('salaryBasis')}>
-              <option value="MONTHLY">Monthly salary amounts</option>
-              <option value="ANNUAL">Annual salary amounts (divided by 12)</option>
-            </select>
-          </div>
-          <div>
-            <label className="label">Pay frequency</label>
-            <select className="input" value={form.payFrequency || 'MONTHLY'} onChange={set('payFrequency')}>
-              <option value="MONTHLY">Monthly</option>
-            </select>
-          </div>
-          <div className="sm:col-span-2 grid gap-3 sm:grid-cols-2">
-            {[
-              ['enableOvertime', 'Include approved overtime'],
-              ['enableIncomeTax', 'Calculate income tax'],
-              ['enableSSF', 'Apply SSF contributions'],
-              ['enableEPF', 'Apply EPF / provident fund contributions'],
-            ].map(([key, label]) => (
-              <label key={key} className="flex items-center gap-3 rounded-lg border border-slate-200 p-3 text-sm">
-                <input type="checkbox" checked={form[key] !== false} onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.checked }))} />
-                <span>{label}</span>
-              </label>
-            ))}
-          </div>
-          <div className="sm:col-span-2 rounded-lg bg-amber-50 p-3 text-xs text-amber-900">
-            Turning a statutory or tax switch off changes future calculations; it does not erase prior deductions, payment records or audit history. Confirm the legal and company-policy basis before changing these controls.
-          </div>
           <div className="sm:col-span-2">
             <label className="label">Address</label>
-            <input className="input" value={form.address || ''} onChange={set('address')} />
+            <input className="input" value={form.address || ''} onChange={set('address')} readOnly={!canManage} disabled={!canManage} />
           </div>
           <div className="sm:col-span-2">
             <label className="label">Payslip Footer</label>
-            <textarea className="input" value={form.payslipFooter || ''} onChange={set('payslipFooter')} />
+            <textarea className="input" value={form.payslipFooter || ''} onChange={set('payslipFooter')} readOnly={!canManage} disabled={!canManage} />
           </div>
           <div className="sm:col-span-2">
             <label className="label">Payslip Signature</label>
-            <input className="input" value={form.payslipSignature || ''} onChange={set('payslipSignature')} />
+            <input className="input" value={form.payslipSignature || ''} onChange={set('payslipSignature')} readOnly={!canManage} disabled={!canManage} />
           </div>
         </div>
-        <button type="submit" disabled={saving} className="btn-primary">
+        {canManage && <button type="submit" disabled={saving} className="btn-primary">
           {saving ? 'Saving…' : 'Save changes'}
-        </button>
+        </button>}
       </form>
 
       <div className="card space-y-4">
@@ -137,7 +110,7 @@ export default function CompanyPage() {
           </div>
           <div className="min-w-0"><p className="font-semibold text-slate-900">{form.companyName || 'Your company'}</p><p className="text-sm text-slate-500">Live brand preview</p></div>
         </div>
-        <input
+        {canManage && <input
           type="file"
           accept="image/jpeg,image/png,image/webp"
           onChange={async (e) => {
@@ -156,7 +129,7 @@ export default function CompanyPage() {
               toast.error(getError(err));
             }
           }}
-        />
+        />}
       </div>
     </div>
   );

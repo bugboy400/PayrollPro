@@ -1,3 +1,5 @@
+> Historical implementation note dated 2026-12-14. Current setup and database instructions are in `SETUP.md` and the 2026-12-15 hardening note. Do not follow old seed instructions against a database with company data.
+
 # Payroll configuration guidance update — 2026-12-14
 
 ## Included changes
@@ -24,7 +26,6 @@ From the `backend` directory:
 ```bash
 npx prisma migrate deploy
 npx prisma generate
-npm run seed
 ```
 
 Then restart the backend and frontend. The seed uses upserts for permission records and Payroll Manager role defaults; it does not delete employees, users, salary structures or payroll history.

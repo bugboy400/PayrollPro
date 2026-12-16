@@ -1,3 +1,5 @@
+> Historical implementation note dated 2026-12-14. Current setup and database instructions are in `SETUP.md` and the 2026-12-15 hardening note. Do not follow old seed instructions against a database with company data.
+
 # PayrollPro permission-system correction — 2026-12-14
 
 ## What was corrected
@@ -19,7 +21,7 @@
 
 ## Deployment
 
-No Prisma schema change or database migration is required for this correction. After replacing the project source, run `npm run seed` from `backend` to ensure the current permission registry and Payroll Manager role defaults are present, then restart the backend and frontend.
+No Prisma schema change or database migration is required for this correction. This is a historical note. The current release carries the relevant permission and role changes in its committed migrations. Follow the current `SETUP.md` instructions and do not run the seed script against an existing company database.
 
 ## Payroll Manager defaults and overrides
 

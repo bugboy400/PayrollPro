@@ -32,14 +32,16 @@ test("notification email retry backs off and stops after eight attempts", () => 
   assert.deepEqual(emailRetryPlan(8, now), { status: "FAILED", nextAttemptAt: null });
 });
 
-test('payment verification requires the opposite management role and a different user', () => {
+test('payment evidence verification allows Admin or HR but never the initiator', () => {
   assert.equal(requiredPaymentVerifierRole('ADMIN'), 'PAYROLL_MANAGER');
   assert.equal(requiredPaymentVerifierRole('PAYROLL_MANAGER'), 'ADMIN');
   assert.equal(requiredPaymentVerifierRole('HR'), null);
-  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'ADMIN', verifierId: 2, verifierRole: 'PAYROLL_MANAGER' }), true);
+  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'PAYROLL_MANAGER', verifierId: 2, verifierRole: 'HR' }), true);
   assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'PAYROLL_MANAGER', verifierId: 2, verifierRole: 'ADMIN' }), true);
-  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'ADMIN', verifierId: 1, verifierRole: 'PAYROLL_MANAGER' }), false);
-  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'ADMIN', verifierId: 2, verifierRole: 'HR' }), false);
+  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'ADMIN', verifierId: 1, verifierRole: 'HR' }), false);
+  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'ADMIN', verifierId: 2, verifierRole: 'HR' }), true);
+  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'PAYROLL_MANAGER', verifierId: 1, verifierRole: 'ADMIN' }), false);
+  assert.equal(canVerifyPayment({ initiatedById: 1, initiatorRole: 'PAYROLL_MANAGER', verifierId: 2, verifierRole: 'EMPLOYEE' }), false);
 });
 
 test('employee confirmation is required before reconciliation and payroll settlement', () => {
@@ -47,6 +49,6 @@ test('employee confirmation is required before reconciliation and payroll settle
   assert.equal(canReconcilePayment('EMPLOYEE_CONFIRMED'), true);
   assert.equal(canReconcilePayment('RECONCILED'), false);
   assert.equal(isPaymentSettledForPayroll('VERIFIED'), false);
-  assert.equal(isPaymentSettledForPayroll('EMPLOYEE_CONFIRMED'), false);
+  assert.equal(isPaymentSettledForPayroll('EMPLOYEE_CONFIRMED'), true);
   assert.equal(isPaymentSettledForPayroll('RECONCILED'), true);
 });

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
 import { useAuth } from '../../contexts/AuthContext';
+import { Link } from 'react-router-dom';
 
 /**
  * Backend:
@@ -181,6 +182,16 @@ export default function AttendancePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date, user?.role]);
 
+  // Keep an employee's open attendance session refreshed while the page remains open,
+  // allowing the backend to queue the scheduled check-out reminder after shift end.
+  useEffect(() => {
+    if (!isEmployee) return undefined;
+    const refresh = window.setInterval(() => {
+      api.get('/attendance').then(({ data }) => setRows(Array.isArray(data) ? data : data?.data || [])).catch(() => {});
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(refresh);
+  }, [isEmployee]);
+
   const checkIn = async () => {
     setBusy(true);
     try {
@@ -350,8 +361,8 @@ export default function AttendancePage() {
             </p>
           )}
           {todayRow?.checkInStatus === 'APPROVED' && !todayRow?.checkOut && (
-            <p className="mt-2 rounded-lg bg-green-50 px-3 py-2 text-sm text-green-900">
-              Check-in approved. You can check out when you leave.
+            <p className={`mt-2 rounded-lg px-3 py-2 text-sm ${todayRow?.checkOutRequired ? 'bg-rose-50 text-rose-900' : 'bg-green-50 text-green-900'}`}>
+              {todayRow?.checkOutRequired ? <><strong>Check-out required.</strong> Your scheduled shift has ended. Check out now, or contact HR if you are working approved overtime.</> : <>Check-in approved. Remember to check out when your shift ends. If you will work beyond scheduled hours, submit an overtime request for approval.</>}
             </p>
           )}
           {todayRow?.checkInStatus === 'APPROVED' && todayRow?.checkOut && todayRow?.checkOutStatus === 'PENDING' && (
@@ -386,6 +397,7 @@ export default function AttendancePage() {
               Check out
             </button>
           </div>
+        <div className="mt-3"><Link to="/time-leave?tab=overtime" className="text-sm font-medium text-blue-700 underline">Apply for overtime</Link></div>
         </div>
       )}
 

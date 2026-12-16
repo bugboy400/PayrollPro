@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculatePayroll, calculateProgressiveTax } from '../src/services/payroll.js';
+import { calculatePayroll, calculateProgressiveTax, validateProgressiveTaxBrackets, selectTaxBracketsForEmployee, taxEligibilityGroupsConflict } from '../src/services/payroll.js';
 
 test('progressive tax calculator is configurable', () => {
   const brackets = [
@@ -10,6 +10,33 @@ test('progressive tax calculator is configurable', () => {
   ];
   assert.equal(calculateProgressiveTax(75000, brackets), 2500);
   assert.equal(calculateProgressiveTax(150000, brackets), 15000);
+});
+
+test('verified tax band schedule must start at zero, be contiguous and have one open-ended top band', () => {
+  assert.equal(validateProgressiveTaxBrackets([
+    { lowerBound: 0, upperBound: 500000, rate: 0 },
+    { lowerBound: 500000, upperBound: 1000000, rate: 10 },
+    { lowerBound: 1000000, upperBound: null, rate: 20 },
+  ]).valid, true);
+
+  assert.match(validateProgressiveTaxBrackets([
+    { lowerBound: 1000000, upperBound: null, rate: 1 },
+  ]).reason, /start at NPR 0/);
+
+  assert.match(validateProgressiveTaxBrackets([
+    { lowerBound: 0, upperBound: 500000, rate: 0 },
+    { lowerBound: 600000, upperBound: null, rate: 20 },
+  ]).reason, /gap between adjacent bands/);
+
+  assert.match(validateProgressiveTaxBrackets([
+    { lowerBound: 0, upperBound: 500000, rate: 0 },
+    { lowerBound: 400000, upperBound: null, rate: 20 },
+  ]).reason, /overlapping adjacent bands/);
+
+  assert.match(validateProgressiveTaxBrackets([
+    { lowerBound: 0, upperBound: 500000, rate: 0 },
+    { lowerBound: 500000, upperBound: 1000000, rate: 10 },
+  ]).reason, /highest tax band must cover income/);
 });
 
 test('payroll calculator computes gross, statutory deductions and net', () => {
@@ -32,14 +59,14 @@ test('payroll calculator computes gross, statutory deductions and net', () => {
 
 test('payroll calculator applies configurable unpaid leave deduction', () => {
   const result = calculatePayroll({
-    salary: { basicSalary: 60000, housingAllowance: 0, transportAllowance: 0, otherAllowance: 0, overtimeRate: 0, employeeSSF: 0, employeePF: 0 },
+    salary: { basicSalary: 60000, housingAllowance: 10000, transportAllowance: 0, otherAllowance: 0, overtimeRate: 0, employeeSSF: 0, employeePF: 0 },
     workingDays: 20,
     unpaidLeaveDays: 2,
     taxBrackets: [{ lowerBound: 0, upperBound: 1000000, rate: 0 }]
   });
-  assert.equal(result.unpaidLeaveDeduction, 6000);
-  assert.equal(result.gross, 54000);
-  assert.equal(result.net, 54000);
+  assert.equal(result.unpaidLeaveDeduction, 7000);
+  assert.equal(result.gross, 63000);
+  assert.equal(result.net, 63000);
 });
 
 test('monthly withholding annualizes progressive tax and credits year-to-date withholding', () => {
@@ -173,4 +200,39 @@ test('verified other employer contributions are calculated separately from emplo
   });
   assert.equal(result.employerOtherContributions, 1000);
   assert.equal(result.net, 50000);
+});
+
+
+test("tax schedule eligibility selects the most specific matching gender and marital group", () => {
+  const general = { taxCategory: "GENERAL", genderCriteria: "ANY", maritalStatusCriteria: "ANY", scheduleVersion: 1, lowerBound: 0, upperBound: null, rate: 10 };
+  const female = { ...general, genderCriteria: "FEMALE", rate: 12 };
+  const marriedFemale = { ...female, maritalStatusCriteria: "MARRIED", rate: 15 };
+  assert.deepEqual(selectTaxBracketsForEmployee([general, female, marriedFemale], "GENERAL", "Female", "Married"), [marriedFemale]);
+  assert.deepEqual(selectTaxBracketsForEmployee([general, female, marriedFemale], "GENERAL", "Male", "Single"), [general]);
+});
+
+test("tax schedule eligibility supports other marital statuses and rejects ambiguous same-specificity matches", () => {
+  const other = { taxCategory: "GENERAL", genderCriteria: "ANY", maritalStatusCriteria: "OTHER", scheduleVersion: 1, lowerBound: 0, upperBound: null, rate: 10 };
+  assert.deepEqual(selectTaxBracketsForEmployee([other], "GENERAL", "Other", "Widowed"), [other]);
+  const conflict = [other, { ...other, genderCriteria: "FEMALE", maritalStatusCriteria: "ANY" }];
+  assert.throws(() => selectTaxBracketsForEmployee(conflict, "GENERAL", "Female", "Widowed"), /More than one tax schedule matches/);
+});
+
+
+test('progressive schedule taxes only the income falling inside each configured band', () => {
+  const bands = [
+    { lowerBound: 0, upperBound: 500000, rate: 1 },
+    { lowerBound: 500000, upperBound: 700000, rate: 10 },
+    { lowerBound: 700000, upperBound: 1000000, rate: 20 },
+    { lowerBound: 1000000, upperBound: null, rate: 30 },
+  ];
+  assert.equal(calculateProgressiveTax(600000, bands), 15000);
+  assert.equal(calculateProgressiveTax(1200000, bands), 145000);
+});
+
+
+test('tax eligibility prevents ambiguous equal-specificity overlapping groups', () => {
+  assert.equal(taxEligibilityGroupsConflict({ genderCriteria: "FEMALE", maritalStatusCriteria: "ANY" }, { genderCriteria: "ANY", maritalStatusCriteria: "MARRIED" }), true);
+  assert.equal(taxEligibilityGroupsConflict({ genderCriteria: "ANY", maritalStatusCriteria: "ANY" }, { genderCriteria: "FEMALE", maritalStatusCriteria: "ANY" }), false);
+  assert.equal(taxEligibilityGroupsConflict({ genderCriteria: "FEMALE", maritalStatusCriteria: "ANY" }, { genderCriteria: "FEMALE", maritalStatusCriteria: "MARRIED" }), false);
 });

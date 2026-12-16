@@ -9,17 +9,19 @@
 
 1. Create `backend/.env` from `backend/.env.example` and set `DATABASE_URL` and a strong `JWT_SECRET`.
 2. Create `frontend/.env` from `frontend/.env.example` if you are not using the default API URL.
-3. Install backend dependencies and generate Prisma Client:
+3. Back up PostgreSQL. Test the migration chain against a disposable database first. Then install backend dependencies, validate the schema, generate Prisma Client and deploy committed migrations:
 
 ```powershell
 cd backend
-npm install
+npm ci
+npx prisma validate
 npx prisma generate
-npx prisma migrate dev
-npm run seed
+npx prisma migrate deploy
 npm test
 npm run dev
 ```
+
+Do not run `npm run seed` against an existing company database. The seed script is only for a new, empty, disposable demo database.
 
 4. In another terminal:
 
@@ -63,4 +65,4 @@ docker compose up --build
 Frontend: `http://localhost:8080`  
 API health: `http://localhost:5000/api/health`
 
-The backend container applies migrations and runs the idempotent seed before starting. Replace the default compose password and JWT secret for real deployment.
+Docker instructions are for local demonstration only. Do not run a seed step against a company database. For production, use a separately reviewed deployment that backs up PostgreSQL and applies committed migrations without seeding.

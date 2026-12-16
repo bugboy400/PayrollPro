@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Bell, CheckCheck, RefreshCw } from 'lucide-react';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
+import { useNavigate } from 'react-router-dom';
+import { getNotificationDestination } from '../../lib/notificationNavigation';
+import { useAuth } from '../../contexts/AuthContext';
 
 const FILTERS = [
   { value: 'ALL', label: 'All' },
@@ -10,6 +13,8 @@ const FILTERS = [
 ];
 
 export default function NotificationsPage() {
+  const navigate = useNavigate();
+  const { user } = useAuth();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -44,9 +49,19 @@ export default function NotificationsPage() {
       await api.patch(`/notifications/${id}/read`);
       setRows((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
       window.dispatchEvent(new Event('payrollpro:notifications-changed'));
+      return true;
     } catch (err) {
       toast.error(getError(err));
+      return false;
     }
+  };
+
+  const openNotification = async (notification) => {
+    if (!notification.isRead) {
+      const updated = await markRead(notification.id);
+      if (!updated) return;
+    }
+    navigate(getNotificationDestination(notification, user?.role));
   };
 
   const markAllRead = async () => {
@@ -105,14 +120,14 @@ export default function NotificationsPage() {
           </div>
         ) : filteredRows.map((n) => (
           <div key={n.id} className={`flex items-start justify-between gap-4 px-5 py-4 ${!n.isRead ? 'bg-brand-50/50 dark:bg-brand-950/20' : ''}`}>
-            <div className="min-w-0">
+            <button type="button" onClick={() => openNotification(n)} className="min-w-0 flex-1 text-left">
               <div className="flex flex-wrap items-center gap-2">
                 <p className="font-medium">{n.title}</p>
                 {!n.isRead && <span className="rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-brand-700 dark:bg-brand-900/50 dark:text-brand-300">Unread</span>}
               </div>
               <p className="mt-0.5 text-sm text-slate-600 dark:text-slate-300">{n.message}</p>
-              <p className="mt-1 text-xs text-slate-400">{n.createdAt ? new Date(n.createdAt).toLocaleString() : ''} · {n.type}</p>
-            </div>
+              <p className="mt-1 text-xs text-slate-400">{n.createdAt ? new Date(n.createdAt).toLocaleString() : ''} · {n.type} · Open</p>
+            </button>
             {!n.isRead && <button type="button" className="btn-ghost shrink-0 text-xs" onClick={() => markRead(n.id)}>Mark read</button>}
           </div>
         ))}

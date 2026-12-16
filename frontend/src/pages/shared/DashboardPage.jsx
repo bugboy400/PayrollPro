@@ -3,7 +3,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import api, { getError } from '../../api/client';
 import {
   Users, Wallet, CalendarDays, FileText, AlertCircle, UserRound,
-  ClipboardCheck, Clock3, ShieldCheck, Target, Banknote, BriefcaseBusiness,
+  ClipboardCheck, Clock3, ShieldCheck, Banknote, BriefcaseBusiness,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { formatNPR } from '../../lib/format';
@@ -64,7 +64,6 @@ export default function DashboardPage() {
     if (role === 'EMPLOYEE') {
       return [
         { title: 'Leave Balance', value: employee.leaveBalance == null ? null : `${Number(employee.leaveBalance).toLocaleString()} days`, icon: CalendarDays, subtitle: `${Number(employee.leaveUsed || 0).toLocaleString()} days used this year`, emptyLabel: 'Not available' },
-        { title: 'Performance Goals', value: employee.goals ?? 0, icon: Target, subtitle: 'Goals assigned to you' },
         { title: 'Latest Payroll', value: latestPayroll?.period ? periodLabel(latestPayroll.period) : null, icon: FileText, subtitle: latestPayroll?.period?.status || 'No processed payroll', emptyLabel: 'No payroll record' },
         { title: 'Net Pay', value: latestPayroll ? money(latestPayroll.net) : null, icon: Banknote, subtitle: 'Latest payroll record', emptyLabel: 'No payroll record' },
         { title: 'Open Reports', value: employee.openReports ?? 0, icon: AlertCircle, subtitle: 'Reports you submitted' },

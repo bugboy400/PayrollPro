@@ -4,8 +4,7 @@ import {
   Role,
   EmploymentStatus,
   LeavePayment,
-  AccrualType,
-  PerformanceStatus
+  AccrualType
 } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 
@@ -423,74 +422,6 @@ async function main() {
   }
 
   // ============================================================
-  // 10. PERFORMANCE CYCLE
-  // ============================================================
-
-  const cycle = await prisma.performanceCycle.upsert({
-    where: {
-      name_year: {
-        name: `Annual Performance ${year}`,
-        year
-      }
-    },
-    update: {
-      status: PerformanceStatus.OPEN
-    },
-    create: {
-      name: `Annual Performance ${year}`,
-      year,
-      startDate: new Date(`${year}-01-01`),
-      endDate: new Date(`${year}-12-31`),
-      status: PerformanceStatus.OPEN
-    }
-  });
-
-  // Demo performance goal for EMP0001
-  if (demo) {
-    let goal = await prisma.performanceGoal.findFirst({
-      where: {
-        cycleId: cycle.id,
-        employeeId: demo.id,
-        title: 'Annual delivery goals'
-      }
-    });
-
-    if (!goal) {
-      goal = await prisma.performanceGoal.create({
-        data: {
-          cycleId: cycle.id,
-          employeeId: demo.id,
-          title: 'Annual delivery goals',
-          description:
-            'Demonstration performance goal for the FYP presentation.',
-          weight: 100,
-          target: 100,
-          actual: 90
-        }
-      });
-    }
-
-    const existingKpi = await prisma.employeeKPI.findFirst({
-      where: {
-        goalId: goal.id,
-        name: 'Goal achievement'
-      }
-    });
-
-    if (!existingKpi) {
-      await prisma.employeeKPI.create({
-        data: {
-          goalId: goal.id,
-          employeeId: demo.id,
-          name: 'Goal achievement',
-          weight: 100,
-          score: 90
-        }
-      });
-    }
-  }
-
-  // ============================================================
   // 11. AUDIT LOG
   // ============================================================
 
@@ -512,7 +443,7 @@ async function main() {
   // ============================================================
 
   console.log(
-    `PayrollPro seed complete: ${DEMO_EMPLOYEE_COUNT} demo employees, exactly 104 demo login accounts, configuration and ${year} performance cycle.`
+    `PayrollPro seed complete: ${DEMO_EMPLOYEE_COUNT} demo employees, exactly 104 demo login accounts, configuration.`
   );
 }
 

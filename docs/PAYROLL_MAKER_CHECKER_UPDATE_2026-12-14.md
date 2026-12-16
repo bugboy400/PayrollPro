@@ -1,3 +1,5 @@
+> Historical implementation note dated 2026-12-14. Current setup and database instructions are in `SETUP.md` and the 2026-12-15 hardening note. Do not follow old seed instructions against a database with company data.
+
 # Payroll maker-checker controls — 14 December 2026
 
 ## Scope
@@ -27,7 +29,6 @@ Apply `backend/prisma/migrations/20261214180000_payroll_maker_checker/migration.
 cd backend
 npx prisma migrate deploy
 npx prisma generate
-npm run seed
 ```
 
 The SQL migration also inserts the four reviewer permissions and grants them to the Payroll Manager role. The seed command is safe to rerun for these upserted permissions.

@@ -37,7 +37,6 @@ export default function LoginPage() {
     setLoading(true);
     try {
       const data = await login(email.trim().toLowerCase(), password);
-      toast.success('Welcome back');
       if (data.mustChangePassword || data.user?.mustChangePassword) {
         navigate('/profile?changePassword=1');
       } else {
@@ -69,7 +68,7 @@ export default function LoginPage() {
             <span className="text-2xl font-semibold">PayrollPro</span>
           </div>
           <h1 className="mt-16 text-4xl font-bold leading-tight">
-            Enterprise Payroll,<br />HR & Performance
+            Enterprise Payroll,<br />Human Resources
           </h1>
           <p className="mt-4 max-w-md text-brand-100">
             Secure, scalable workforce management for modern organizations.

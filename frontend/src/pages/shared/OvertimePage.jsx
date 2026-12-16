@@ -61,7 +61,7 @@ export default function OvertimePage() {
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Overtime</h1>
-          <p className="text-sm text-slate-500">Requests and approvals</p>
+          <p className="text-sm text-slate-500">Submit an OT request before working beyond your scheduled shift. Only approved OT hours are included in payroll; extra attendance time alone does not create an OT payment.</p>
         </div>
         {canRequest && <button type="button" className="btn-primary" onClick={() => setShowForm(!showForm)}>
           {showForm ? 'Cancel' : 'Request overtime'}

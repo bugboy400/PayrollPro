@@ -46,3 +46,9 @@ Serve the `dist/` folder (or use the Docker frontend image that points `VITE_API
 - Employee accounts are **not** created from Users & Accounts (matches backend rules).
 - Account limits and permissions follow the backend `AccountLimit` + permission system.
 - Expand forms (create employee, leave request, attendance actions) against the exact request bodies in `old_server.js` as needed.
+
+## 2026-12-15 additions
+
+- Payroll Controls (`/payroll-controls`): post-approval adjustment ledger and employee deduction catalogue.
+- Reports & Analytics: dynamic payroll, employee, payment and deduction exports in CSV, XLSX and PDF.
+- Administration → Email Delivery (`/admin/email`): Admin-only SMTP status and test email screen.

@@ -1,250 +1,142 @@
-# PayrollPro
+# PayrollPro — Chat 18 coordinated implementation
 
-**Enterprise payroll and workforce management platform**
+This package is a coordinated update to the latest Eval17/18 project source. It includes the previously discussed payroll setup fixes plus the requested tax/statutory lifecycle, Company Profile cleanup, Performance retirement and notification popover behavior.
 
-PayrollPro is a full-stack HR and payroll system designed for real organizational use: multi-role access, attendance with approval workflow, leave management, salary structures, payroll processing, payslips, and administration — backed by a single Node.js API and PostgreSQL database.
+## Main changes
 
----
+### Income tax schedules
+- Complete progressive annual schedules are created, edited, submitted and independently verified as one unit.
+- Gender and marital-status eligibility filters remain available for flexibility. The current general schedule should use `ANY` gender and `ANY` marital status when one rate set applies to everyone; the filters do not invent different tax rates.
+- Validation requires a zero starting band, contiguous non-overlapping bands and one open-ended final band.
+- A correction to a verified schedule creates a new complete schedule version. The prior version remains available in history and is hidden from the default current-schedule view after it is superseded. Use **Show version history** to inspect and correct an older version.
+- An unverified draft/returned schedule can be deleted by its original proposer. A verified schedule is retired only through an independently reviewed Configuration Change request; it is not physically erased.
 
-## Architecture
+### Progressive payroll tax and salary basis
+- Payroll tax is calculated progressively by marginal band, not by applying one bracket rate to all income.
+- The payroll service annualizes taxable income using actual year-to-date taxable income plus projected remaining payroll periods, calculates annual tax, credits prior withholding, and distributes the remaining liability over the remaining periods.
+- Salary basis is explicit at the salary-component level (monthly or annual). The company default is now managed in Payroll Setup; annual components are divided by 12 for monthly payroll.
+- Calculation snapshots retain salary basis, annual taxable income/liability, year-to-date withholding, selected schedule bands and payroll policy values.
 
-```
-React (Vite) Web App          Flutter Mobile (planned / shared API)
-         │                              │
-         └──────────── HTTPS ───────────┘
-                        │
-                 Node.js + Express
-                        │
-                   Prisma ORM
-                        │
-                    PostgreSQL
-```
+### Statutory and employer-contribution rules
+- Unverified statutory drafts/returned rules can be edited or deleted by their original proposer.
+- Verified statutory rules can be corrected by requesting a new version through Configuration Changes. The existing verified rule stays active until the replacement passes its own independent verification and activation.
+- Retirement of a verified statutory rule or employee statutory assignment requires an independent Configuration Change approval. Verified history is retained.
+- Employee statutory assignments can request correction or retirement through the same approval workflow. Existing single-applicable-scheme overlap checks and bulk assignment review are retained.
+- Verified other employer-contribution rules now use the same independent correction/retirement request flow. The direct retirement endpoint is blocked to prevent bypassing review.
 
-- **One backend** — all business logic, auth, and permissions live on the API  
-- **One database** — no artificial employee limits in application design  
-- **API-first** — web and mobile consume the same REST endpoints  
+### Company Profile, Payroll Setup and payroll operations
+- Removed duplicate payroll policy controls from Company Profile. Salary basis, overtime and payroll service switches are managed in Payroll Setup.
+- Company Profile remains for company identity, fiscal-year and payslip details.
+- Renamed the navigation/page heading **Payroll Controls** to **Payroll Adjustments & Deductions**. It remains the operational area for post-payroll adjustments, reversals, recoveries and authorized employee deductions.
+- Configuration Changes is the independent approval inbox/history for correcting or retiring verified configuration; it is separate from operational payroll adjustments.
 
----
+### Performance module retirement
+- Removed Performance from navigation, frontend routes, employee dashboard summaries, reports and permission catalogs/seeds.
+- Disabled the old Performance API namespace.
+- Added migration `20261216120000_remove_performance_module`, which deletes Performance-only permission assignments and drops `PerformanceReview`, `EmployeeKPI`, `PerformanceGoal`, `PerformanceCycle` and `PerformanceStatus`.
+- Performance-specific data is destructive and cannot be recovered from the live database after migration unless restored from backup. Unrelated employees, payroll, HR records and general audit history are retained.
 
-## Tech stack
+### Notifications
+- The header bell opens an anchored notification popover without leaving the current page.
+- Clicking outside or pressing Escape closes it; clicking the bell toggles it.
+- It shows recent notifications, unread state and timestamps.
+- Clicking a notification marks it read and navigates to the owning PayrollPro area based on notification type and user role.
+- **Mark all read** updates notifications for the signed-in user. **Show all notifications** opens the full Notifications page, which also supports filters and individual read actions.
 
-| Layer | Technology |
-|--------|------------|
-| Frontend | React 18, Vite, React Router, Tailwind CSS, Axios |
-| Backend | Node.js, Express |
-| ORM | Prisma |
-| Database | PostgreSQL |
-| Auth | JWT sessions, role-based access (ADMIN, HR, PAYROLL_MANAGER, EMPLOYEE) |
-| PDF | PDFKit (payslip generation) |
+### Other carried-forward fixes
+- Authenticated API rate limiting is bucketed by user rather than shared office/NAT IP, with separate read/write ceilings; unauthenticated traffic remains IP-limited.
+- The automatic official compliance-rate monitor and its scheduled refresh path/UI are removed. Official rates must be checked and entered with a source and effective date.
+- Statutory bulk assignments, deduction authorization/recovery workflows, payroll processing recovery and payment lifecycle safeguards from the prior Eval17/18 source are retained.
+- Nepal/Indian digit grouping is retained for display; stored/calculated numbers remain numeric.
 
----
+## Validation performed in the packaging environment
 
-## Roles
+- Backend automated tests: **83 passed, 0 failed** (`npm test`).
+- Backend JavaScript syntax checks: passed for `server.js`, `seed.js` and `seed.demo.js`.
+- Frontend JSX/JavaScript parse checks: **45 files, 0 parse errors**.
+- Notification destination checks: **6 passed**.
+- Prisma CLI `format` / `validate` / client generation: **not run** because the Prisma package could not be installed in this environment (npm registry request timed out).
+- Vite production build: **not run** because frontend dependencies were not installed.
+- PostgreSQL migration/integration tests and a 100-user concurrency/load test: **not run**. User-based rate limiting is a code-level improvement, not proof of measured 100-user capacity. Multi-instance deployments need a shared rate-limit store.
 
-| Role | Typical access |
-|------|----------------|
-| **ADMIN** | Full system: org setup, users, permissions, payroll approval, audit, reports |
-| **HR** | Employees, attendance approval, leave, holidays, reports |
-| **PAYROLL_MANAGER** | Salary, payroll processing, payslips (scoped by permissions) |
-| **EMPLOYEE** | Own attendance, leave, payslips, profile, concerns |
 
-Granular **user permissions** can extend access beyond the base role (backend-enforced).
+## Payroll run lifecycle update
 
----
+The current package includes the additional payroll run lifecycle changes documented in [PAYROLL_RUN_LIFECYCLE_UPDATE.md](PAYROLL_RUN_LIFECYCLE_UPDATE.md): Draft/Failed deletion with financial-history protection, separate Retry and Reprocess actions, failed-run cancellation, exact-period display, and atomic processing claims for concurrent requests. This update makes no Prisma schema changes and adds no migration.
 
-## Features implemented
+## Windows installation
 
-### Core platform
-- [x] System setup / first admin bootstrap  
-- [x] Email-based auth, login, password flows  
-- [x] Role-based dashboards and navigation  
-- [x] Company profile, account limits, organization (branches, departments, designations)  
-- [x] User management and permission grants  
-- [x] Audit logging  
-- [x] Notifications (API-backed)  
+1. Stop backend and frontend terminals with `Ctrl+C`.
+2. Keep a copy of your current `D:\PayrollPro` folder and a fresh PostgreSQL backup.
+3. Extract this ZIP to a temporary folder, for example `D:\PayrollPro_Chat18_Update`.
+4. Copy the extracted `PayrollPro` source into the existing `D:\PayrollPro` folder without deleting `.env`, `.env.local`, `node_modules`, uploads or private uploads. Example:
 
-### Workforce
-- [x] Employee CRUD and profiles  
-- [x] **Attendance** — check-in / check-out with HR/Admin approval  
-- [x] `AttendanceRequest` history (approve / reject by request id)  
-- [x] Overtime requests  
-- [x] **Leave** — types configuration, requests, approve/reject, balances  
-- [x] Holidays  
-
-### Payroll
-- [x] Salary structures  
-- [x] Payroll periods and processing  
-- [x] Statutory fields (SSF / PF on records)  
-- [x] Payslips (web preview + print; API PDF endpoint)  
-- [x] Tax brackets (admin)  
-
-### Reporting
-- [x] Reports & analytics (admin-oriented)  
-- [x] Reports & concerns (employee / assignee workflow)  
-
-### UI / UX
-- [x] Responsive layout (sidebar + top bar)  
-- [x] Profile menu (personal details, settings, logout)  
-- [x] Elegant payslip print layout  
-
----
-
-## Project structure
-
-```
-PayrollPro/
-├── backend/
-│   ├── prisma/
-│   │   ├── schema.prisma
-│   │   ├── migrations/
-│   │   └── seed.js
-│   ├── src/
-│   │   ├── server.js          # main API
-│   │   └── ...
-│   ├── package.json
-│   └── .env.example
-├── frontend/
-│   ├── src/
-│   │   ├── api/
-│   │   ├── contexts/
-│   │   ├── layouts/
-│   │   ├── pages/
-│   │   └── ...
-│   ├── package.json
-│   └── .env.example
-├── docs/
-├── setup.ps1
-└── README.md
+```cmd
+robocopy "D:\PayrollPro_Chat18_Update\PayrollPro" "D:\PayrollPro" /E /XD node_modules .git
 ```
 
----
+5. Because `robocopy /E` does not delete files removed from the new source, remove the old unused Performance page if it still exists:
 
-## Getting started
+```cmd
+del "D:\PayrollPro\frontend\src\pages\shared\PerformancePage.jsx"
+```
 
-### Prerequisites
+Do not overwrite your existing `backend\.env` or `frontend\.env` files. The ZIP does not contain secrets or `node_modules`.
 
-- Node.js 18+  
-- PostgreSQL 14+  
-- npm  
+## Validate and migrate
 
-### 1. Database
+Run in Command Prompt:
 
-Create a database and set `DATABASE_URL` in `backend/.env` (see `backend/.env.example`).
-
-### 2. Backend
-
-```bash
-cd backend
-cp .env.example .env   # Windows: copy .env.example .env
-npm install
-npx prisma migrate deploy   # or: npx prisma migrate dev
+```cmd
+cd /d D:\PayrollPro\backend
+npx prisma format
+npx prisma validate
 npx prisma generate
-npm start                   # or: node src/server.js
 ```
 
-API default: `http://localhost:5000`
+If all three succeed, create a fresh backup before migration. Example for PostgreSQL 18:
 
-### 3. Frontend
+```cmd
+"C:\Program Files\PostgreSQL\18\bin\pg_dump.exe" -Fc -h localhost -p 5432 -U postgres -d payrollpro -f "D:\PayrollPro\payrollpro_before_chat18_update.dump"
+```
 
-```bash
-cd frontend
-cp .env.example .env
-npm install
+Then deploy migrations:
+
+```cmd
+npx prisma migrate deploy
+```
+
+This package includes these additional migrations beyond the earlier deployed baseline:
+
+- `20261215210000_tax_schedule_eligibility_and_versions`
+- `20261215213000_configuration_change_resubmission`
+- `20261216120000_remove_performance_module`
+
+The Performance migration is destructive only to Performance module data/permissions. Do not continue if Prisma validation or migration reports an error. Do not run `prisma migrate reset`, `prisma db push`, or manually edit `_prisma_migrations`.
+
+## Run
+
+Backend terminal:
+
+```cmd
+cd /d D:\PayrollPro\backend
+npm test
 npm run dev
 ```
 
-App default: `http://localhost:5173`  
-Vite proxies `/api` to the backend.
+Frontend terminal:
 
-### 4. First-time setup
+```cmd
+cd /d D:\PayrollPro\frontend
+npm run build
+npm run dev
+```
 
-1. Open the web app  
-2. Complete **setup** (company + first admin) if the system is uninitialized  
-3. Log in as ADMIN  
-4. Create org structure → HR / payroll users → employees  
-5. Configure **leave types** under Leave → Leave types  
+Open `http://localhost:5173/` and hard-refresh with `Ctrl+Shift+R`.
 
----
+## Important configuration notes
 
-## Attendance workflow
-
-1. Employee **checks in** → `Attendance` + `AttendanceRequest` (PENDING)  
-2. HR/Admin **approves** via `POST /api/attendance/requests/:requestId/approve`  
-3. Employee **checks out** → new request (PENDING)  
-4. HR/Admin **approves** checkout → day COMPLETE (worked duration when both approved)  
-
-**Note:** `checkInStatus` / `checkOutStatus` are optional in the schema so a day is not marked “pending checkout” before a checkout exists.
-
----
-
-## Leave workflow
-
-1. Admin/HR creates **leave types** (name, annual entitlement, payment policy, etc.)  
-2. Employee submits a **leave request**  
-3. HR/Admin **approves** or **rejects**  
-4. On approve, **leave balance** is updated (`opening` / `used`)  
-
----
-
-## Environment
-
-Never commit real secrets. Use:
-
-- `backend/.env` — `DATABASE_URL`, JWT secret, mail settings, etc.  
-- `frontend/.env` — API base URL if not using the Vite proxy  
-
-Templates: `*.env.example`
-
----
-
-## Scripts (backend)
-
-| Command | Purpose |
-|---------|---------|
-| `npm start` | Run API |
-| `npx prisma studio` | Browse data |
-| `npx prisma migrate dev` | Apply migrations in development |
-| `npx prisma generate` | Regenerate Prisma Client |
-
----
-
-## Documentation
-
-See `/docs` for additional notes:
-
-- `ARCHITECTURE.md`  
-- `API.md`  
-- `DATABASE.md`  
-- `SETUP.md`  
-- `ENTERPRISE.md`  
-
----
-
-## Repository
-
-**GitHub:** [https://github.com/bugboy400/PayrollPro](https://github.com/bugboy400/PayrollPro)
-
----
-
-## Status (project progress)
-
-| Area | Status |
-|------|--------|
-| Auth & roles | Working |
-| Employees & org | Working |
-| Attendance check-in/out + approvals | Working (schema + request flow aligned) |
-| Leave types + requests | Working (API fields match Prisma) |
-| Salary / payroll / payslips | Working |
-| Admin permissions UI | Present (backend role gates still apply where coded) |
-| Flutter mobile | Shared API ready; app not required for web delivery |
-| Production hardening | Ongoing (env, HTTPS, backups, rate limits as needed for deployment) |
-
----
-
-## License
-
-Private / academic project unless otherwise stated by the repository owner.
-
----
-
-*PayrollPro — built as a production-oriented final-year system, not a demo CRUD app.*
+- Do not treat illustrative SSF/EPF rates or example tax bands as verified law. Confirm the official authority, coverage, contribution base, eligibility and effective dates before activating rules.
+- Keep the current general tax schedule as `ANY` gender / `ANY` marital status when the same rates apply to all employees. Retain the filters for future legally supported distinctions.
+- Do not physically delete verified rules or processed payroll snapshots. Retire/supersede verified rules through independent approval so historical payroll can still identify the rule version it used.
+- No production claim is made for 100+ concurrent users until a staging load test is run against the actual PostgreSQL deployment.

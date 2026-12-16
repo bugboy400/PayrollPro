@@ -11,6 +11,8 @@ import EmployeeDetailPage from './pages/shared/EmployeeDetailPage';
 import TimeLeavePage from './pages/shared/TimeLeavePage';
 import SalaryPage from './pages/shared/SalaryPage';
 import PayrollPage from './pages/shared/PayrollPage';
+import PayrollControlsPage from './pages/shared/PayrollControlsPage';
+import EmailDeliveryPage from './pages/admin/EmailDeliveryPage';
 import PayslipsPage from './pages/shared/PayslipsPage';
 import UsersPage from './pages/admin/UsersPage';
 import AccountLinkRequestsPage from './pages/admin/AccountLinkRequestsPage';
@@ -28,8 +30,8 @@ import PayrollSetupPage from './pages/admin/PayrollSetupPage';
 import AdministrationPage from './pages/admin/AdministrationPage';
 import OrgPage from './pages/admin/OrgPage';
 import HolidaysPage from './pages/shared/HolidaysPage';
-import PerformancePage from './pages/shared/PerformancePage';
 import LoadingScreen from './components/LoadingScreen';
+import ConfigurationChangesPage from './pages/shared/ConfigurationChangesPage';
 
 function Protected({ children, roles, permissions }) {
   const { user, loading, hasRole, hasAnyPermission } = useAuth();
@@ -65,6 +67,8 @@ export default function App() {
         <Route path="overtime" element={<Navigate to="/time-leave?tab=overtime" replace />} />
         <Route path="salary" element={<Protected roles={['ADMIN', 'HR', 'PAYROLL_MANAGER']} permissions={['SALARY_VIEW', 'SALARY_EDIT']}><SalaryPage /></Protected>} />
         <Route path="payroll" element={<Protected permissions={['PAYROLL_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK', 'PAYSLIP_VIEW', 'PAYMENT_VIEW']}><PayrollPage /></Protected>} />
+        <Route path="payroll-controls" element={<Protected permissions={['PAYROLL_CONFIG_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE']}><PayrollControlsPage /></Protected>} />
+        <Route path="configuration-changes" element={<Protected permissions={['TAX_RULES_MANAGE', 'TAX_RULES_REVIEW', 'STATUTORY_RULES_MANAGE', 'STATUTORY_RULES_REVIEW', 'SCHEME_ASSIGNMENTS_MANAGE', 'SCHEME_ASSIGNMENTS_REVIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE']}><ConfigurationChangesPage /></Protected>} />
         <Route path="payslips" element={<Navigate to="/payroll?tab=payslips" replace />} />
         <Route path="reports" element={<Protected permissions={['REPORT_CREATE', 'REPORT_VIEW_OWN', 'REPORT_VIEW_ASSIGNED', 'REPORT_VIEW_ALL', 'REPORT_COMMENT', 'REPORT_UPDATE', 'REPORT_ASSIGN', 'REPORT_RESOLVE', 'REPORT_CLOSE']}><ReportsPage /></Protected>} />
         <Route path="reports-analytics" element={<Protected permissions={['ANALYTICS_VIEW', 'REPORT_EXPORT']}><ReportsAnalyticsPage /></Protected>} />
@@ -72,12 +76,11 @@ export default function App() {
         <Route path="profile" element={<ProfilePage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="holidays" element={<Protected permissions={['HOLIDAY_VIEW', 'HOLIDAY_MANAGE']}><HolidaysPage /></Protected>} />
-        <Route path="performance" element={<Protected permissions={['PERFORMANCE_VIEW', 'PERFORMANCE_MANAGE']}><PerformancePage /></Protected>} />
         <Route path="audit" element={<Protected permissions={['AUDIT_VIEW']}><AuditPage /></Protected>} />
 
         <Route path="admin" element={<Protected roles={['ADMIN']}><AdministrationPage /></Protected>} />
         <Route path="admin/account-limits" element={<Protected roles={['ADMIN']}><AccountLimitsPage /></Protected>} />
-        <Route path="admin/company" element={<Protected roles={['ADMIN']}><CompanyPage /></Protected>} />
+        <Route path="admin/company" element={<Protected roles={['ADMIN', 'PAYROLL_MANAGER']}><CompanyPage /></Protected>} />
         <Route path="admin/organization" element={<Protected roles={['ADMIN', 'HR']}><OrgPage /></Protected>} />
         <Route path="admin/users" element={<Protected roles={['ADMIN']}><UsersPage /></Protected>} />
         <Route path="admin/account-linking" element={<Protected roles={['ADMIN']}><AccountLinkRequestsPage /></Protected>} />
@@ -86,6 +89,7 @@ export default function App() {
         <Route path="admin/records" element={<Protected roles={['ADMIN']}><AuditPage /></Protected>} />
         <Route path="admin/tax-brackets" element={<Navigate to="/admin/payroll-setup" replace />} />
         <Route path="admin/payroll-setup" element={<Protected permissions={['PAYROLL_CONFIG_VIEW']}><PayrollSetupPage /></Protected>} />
+        <Route path="admin/email" element={<Protected roles={['ADMIN']}><EmailDeliveryPage /></Protected>} />
 
         <Route path="users" element={<Navigate to="/admin/users" replace />} />
         <Route path="company" element={<Navigate to="/admin/company" replace />} />

@@ -12,16 +12,16 @@ const ADMIN_ONLY = new Set([
 const FALLBACK = [
   ['EMPLOYEE_VIEW', 'View employees'], ['EMPLOYEE_CREATE', 'Create employees'], ['EMPLOYEE_EDIT', 'Edit employees'],
   ['SALARY_VIEW', 'View salary'], ['SALARY_EDIT', 'Edit salary'],
-  ['PAYROLL_CONFIG_VIEW', 'View payroll and compliance configuration'], ['PAYROLL_CONFIG_MANAGE', 'Manage payroll service switches'],
+  ['PAYROLL_CONFIG_VIEW', 'View payroll configuration, tax and statutory schemes'], ['PAYROLL_CONFIG_MANAGE', 'Manage payroll service switches'],
   ['TAX_RULES_MANAGE', 'Create and edit income tax rules'], ['TAX_RULES_REVIEW', 'Independently verify income tax rules'],
   ['STATUTORY_RULES_MANAGE', 'Create and edit SSF and EPF rules'], ['STATUTORY_RULES_REVIEW', 'Independently review and activate SSF and EPF rules'],
   ['SCHEME_ASSIGNMENTS_MANAGE', 'Create and edit employee statutory scheme assignments'], ['SCHEME_ASSIGNMENTS_REVIEW', 'Independently verify employee statutory scheme assignments'], ['EMPLOYER_CONTRIBUTIONS_MANAGE', 'Create and edit other employer contributions'], ['EMPLOYER_CONTRIBUTIONS_REVIEW', 'Independently verify and activate employer contributions'],
-  ['TAX_DECLARATIONS_REVIEW', 'Review employee tax declarations'], ['COMPLIANCE_SUGGESTIONS_REVIEW', 'Review compliance source suggestions'],
+  ['TAX_DECLARATIONS_REVIEW', 'Review employee tax declarations'],
   ['CONTRIBUTION_DEPOSITS_MANAGE', 'Manage statutory contribution deposits'],
   ['ATTENDANCE_VIEW', 'View attendance'], ['ATTENDANCE_EDIT', 'Edit attendance'], ['OVERTIME_VIEW', 'View overtime'], ['OVERTIME_REQUEST', 'Submit overtime requests'], ['OVERTIME_MANAGE', 'Approve and manage overtime'],
   ['LEAVE_VIEW', 'View leave'], ['LEAVE_REQUEST', 'Submit leave requests'], ['LEAVE_MANAGE', 'Manage leave'], ['LEAVE_APPROVE', 'Approve leave'],
   ['PAYROLL_VIEW', 'View payroll'], ['PAYROLL_PROCESS', 'Process payroll'], ['PAYROLL_APPROVE', 'Approve payroll'], ['PAYROLL_PAY', 'Initiate payments'], ['PAYROLL_LOCK', 'Lock payroll'],
-  ['PAYSLIP_VIEW', 'View payslips'], ['PAYMENT_VIEW', 'View payment records'], ['PAYMENT_INITIATE', 'Initiate employee payments'], ['PAYMENT_VERIFY', 'Verify payment evidence'], ['PAYMENT_RECONCILE', 'Reconcile payments'], ['PERFORMANCE_VIEW', 'View performance'], ['PERFORMANCE_MANAGE', 'Manage performance'], ['HOLIDAY_VIEW', 'View holidays'], ['HOLIDAY_MANAGE', 'Manage holidays'], ['ANALYTICS_VIEW', 'View reports and analytics'],
+  ['PAYSLIP_VIEW', 'View payslips'], ['PAYMENT_VIEW', 'View payment records'], ['PAYMENT_INITIATE', 'Initiate employee payments'], ['PAYMENT_VERIFY', 'Verify payment evidence'], ['PAYMENT_RECONCILE', 'Reconcile payments'], ['HOLIDAY_VIEW', 'View holidays'], ['HOLIDAY_MANAGE', 'Manage holidays'], ['ANALYTICS_VIEW', 'View reports and analytics'],
   ['REPORT_CREATE', 'Create reports'], ['REPORT_VIEW_OWN', 'View own reports'], ['REPORT_VIEW_ASSIGNED', 'View assigned reports'],
   ['REPORT_VIEW_ALL', 'View all reports'], ['REPORT_ASSIGN', 'Assign reports'], ['REPORT_UPDATE', 'Update reports'],
   ['REPORT_COMMENT', 'Comment on reports'], ['REPORT_RESOLVE', 'Resolve reports'], ['REPORT_CLOSE', 'Close reports'], ['REPORT_EXPORT', 'Export reports'],
@@ -32,8 +32,8 @@ const FALLBACK = [
 
 const groups = [
   ['Employees', ['EMPLOYEE_']], ['Salary', ['SALARY_']],
-  ['Payroll configuration', ['PAYROLL_CONFIG_', 'TAX_RULES_', 'STATUTORY_RULES_', 'SCHEME_ASSIGNMENTS_', 'EMPLOYER_CONTRIBUTIONS_', 'TAX_DECLARATIONS_', 'COMPLIANCE_SUGGESTIONS_', 'CONTRIBUTION_DEPOSITS_']], ['Attendance & overtime', ['ATTENDANCE_', 'OVERTIME_']],
-  ['Leave', ['LEAVE_']], ['Payroll & payslips', ['PAYROLL_', 'PAYSLIP_']], ['Performance & holidays', ['PERFORMANCE_', 'HOLIDAY_']],
+  ['Payroll configuration', ['PAYROLL_CONFIG_', 'TAX_RULES_', 'STATUTORY_RULES_', 'SCHEME_ASSIGNMENTS_', 'EMPLOYER_CONTRIBUTIONS_', 'TAX_DECLARATIONS_', 'CONTRIBUTION_DEPOSITS_']], ['Attendance & overtime', ['ATTENDANCE_', 'OVERTIME_']],
+  ['Leave', ['LEAVE_']], ['Payroll & payslips', ['PAYROLL_', 'PAYSLIP_']], ['Company calendar', ['HOLIDAY_']],
   ['Payments', ['PAYMENT_']], ['Reports & concerns', ['REPORT_']], ['Administration', ['USER_', 'PERMISSION_', 'COMPANY_', 'SECURITY_', 'AUDIT_', 'ANALYTICS_', 'ACCOUNT_LINK_']],
 ];
 

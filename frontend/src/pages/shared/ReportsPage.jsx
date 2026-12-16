@@ -10,6 +10,8 @@ export default function ReportsPage() {
   const canCreate = hasPermission('REPORT_CREATE');
   const canComment = hasPermission('REPORT_COMMENT');
   const canAssign = hasPermission('REPORT_ASSIGN');
+  const canExport = hasPermission('REPORT_EXPORT');
+  const [filters, setFilters] = useState({ q: '', status: '', category: '', priority: '', from: '', to: '' });
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
@@ -28,8 +30,8 @@ export default function ReportsPage() {
   const load = () => {
     setLoading(true);
     api
-      .get('/reports/concerns')
-      .then(({ data }) => setRows(Array.isArray(data) ? data : []))
+      .get('/reports/concerns', { params: Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== '')) })
+      .then(({ data }) => setRows(Array.isArray(data) ? data : (data?.rows || [])))
       .catch((err) => toast.error(getError(err)))
       .finally(() => setLoading(false));
   };
@@ -37,7 +39,22 @@ export default function ReportsPage() {
   useEffect(() => {
     load();
     if (canAssign) api.get('/reports/assignees').then(({ data }) => setAssignees(Array.isArray(data) ? data : [])).catch((err) => toast.error(getError(err)));
-  }, [canAssign]);
+  }, [canAssign, filters.status, filters.category, filters.priority, filters.q, filters.from, filters.to]);
+
+  const exportCsv = async () => {
+    try {
+      const params = Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== ''));
+      const { data } = await api.get('/reports/concerns/export.csv', { params, responseType: 'blob' });
+      const url = URL.createObjectURL(data);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'payrollpro-concerns.csv';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) { toast.error(getError(err)); }
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -64,8 +81,8 @@ export default function ReportsPage() {
 
   const updateStatus = async (status) => {
     if (!detail) return;
-    if (['RESOLVED', 'REJECTED', 'CLOSED', 'REOPENED'].includes(status) && comment.trim().length < 5) {
-      toast.error('Enter a reason of at least five characters before this action.');
+    if (comment.trim().length < 5) {
+      toast.error('Enter an investigation note of at least five characters for this status change.');
       return;
     }
     try {
@@ -116,6 +133,16 @@ export default function ReportsPage() {
           {showForm ? 'Cancel' : 'Submit report'}
         </button>}
       </div>
+
+      <section className="card grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="lg:col-span-2"><label className="label">Search</label><input className="input" value={filters.q} onChange={(e) => setFilters((old) => ({ ...old, q: e.target.value }))} placeholder="Report code, subject or category" /></div>
+        <div><label className="label">Status</label><select className="input" value={filters.status} onChange={(e) => setFilters((old) => ({ ...old, status: e.target.value }))}><option value="">All statuses</option>{['SUBMITTED','ACKNOWLEDGED','UNDER_REVIEW','INVESTIGATING','RESOLVED','REJECTED','CLOSED','REOPENED'].map((v) => <option key={v}>{v}</option>)}</select></div>
+        <div><label className="label">Priority</label><select className="input" value={filters.priority} onChange={(e) => setFilters((old) => ({ ...old, priority: e.target.value }))}><option value="">All priorities</option>{['NORMAL','IMPORTANT','URGENT'].map((v) => <option key={v}>{v}</option>)}</select></div>
+        <div><label className="label">Category</label><input className="input" value={filters.category} onChange={(e) => setFilters((old) => ({ ...old, category: e.target.value }))} placeholder="e.g. Payroll Issue" /></div>
+        <div><label className="label">Created from</label><input className="input" type="date" value={filters.from} onChange={(e) => setFilters((old) => ({ ...old, from: e.target.value }))} /></div>
+        <div><label className="label">Created to</label><input className="input" type="date" value={filters.to} onChange={(e) => setFilters((old) => ({ ...old, to: e.target.value }))} /></div>
+        {canExport && <div className="sm:col-span-2 lg:col-span-5"><button type="button" className="btn-secondary" onClick={exportCsv}>Export filtered concerns (CSV)</button></div>}
+      </section>
 
       {showForm && canCreate && (
         <form onSubmit={submit} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">

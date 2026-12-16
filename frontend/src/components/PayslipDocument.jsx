@@ -23,11 +23,14 @@ export default function PayslipDocument({ data, company }) {
   const period = r.period || {};
   const ref = `PP-${period.year || ''}${String(period.month || '').padStart(2, '0')}-${r.id || data?.id || ''}`;
 
+  const postApprovalImpact = (r.adjustments || []).reduce((sum, item) => sum + Number(item.impactAmount || 0), 0);
+  const adjustedNetPayable = Math.max(0, Number(r.net || 0) + postApprovalImpact);
   const earnings = [
     ['Basic salary', r.basic],
     ['Allowances', r.allowances],
     ['Overtime', r.overtime],
     ['Adjustment (credit)', Number(r.adjustment) > 0 ? r.adjustment : 0],
+    ['Post-approval adjustment (credit)', Math.max(0, postApprovalImpact)],
   ];
   const deductions = [
     ['Unpaid leave', r.unpaidLeaveDeduction],
@@ -36,6 +39,7 @@ export default function PayslipDocument({ data, company }) {
     ['Tax', r.tax],
     ['Other deductions', r.otherDeductions],
     ['Adjustment (debit)', Number(r.adjustment) < 0 ? Math.abs(Number(r.adjustment)) : 0],
+    ['Post-approval adjustment (debit)', Math.max(0, -postApprovalImpact)],
   ];
 
   const earnTotal = earnings.reduce((s, [, v]) => s + Number(v || 0), 0);
@@ -97,9 +101,9 @@ export default function PayslipDocument({ data, company }) {
           <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-slate-400">
             Net pay
           </p>
-          <p className="mt-1 text-xs text-slate-400">Gross {money(r.gross)} − deductions</p>
+          <p className="mt-1 text-xs text-slate-400">Original net {money(r.net)} · approved adjustments included</p>
         </div>
-        <p className="text-3xl font-semibold tracking-tight">{money(r.net)}</p>
+        <p className="text-3xl font-semibold tracking-tight">{money(adjustedNetPayable)}</p>
       </section>
 
       <footer className="flex items-start justify-between gap-6 px-8 py-4 text-[10px] leading-relaxed text-slate-500">

@@ -5,6 +5,26 @@ const api = axios.create({
   timeout: 30000,
 });
 
+// React StrictMode and concurrent page widgets can request the same resource
+// during the same render cycle. Share only in-flight JSON GETs; never cache data.
+const pendingGets = new Map();
+const originalGet = api.get.bind(api);
+api.get = (url, config = {}) => {
+  if (config.signal || config.responseType || config.dedupe === false) {
+    return originalGet(url, config);
+  }
+  const token = localStorage.getItem('pp_token') || '';
+  const key = JSON.stringify([url, config.params || null, token]);
+  const existing = pendingGets.get(key);
+  if (existing) return existing;
+  const request = originalGet(url, config);
+  const shared = request.finally(() => {
+    if (pendingGets.get(key) === shared) pendingGets.delete(key);
+  });
+  pendingGets.set(key, shared);
+  return shared;
+};
+
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('pp_token');
   if (token) {

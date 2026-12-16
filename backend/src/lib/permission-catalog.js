@@ -24,8 +24,6 @@ export const PERMISSIONS = [
   ["PAYMENT_INITIATE", "Initiate employee payments"],
   ["PAYMENT_VERIFY", "Verify payment evidence"],
   ["PAYMENT_RECONCILE", "Reconcile payments"],
-  ["PERFORMANCE_VIEW", "View performance"],
-  ["PERFORMANCE_MANAGE", "Manage performance cycles and reviews"],
   ["HOLIDAY_VIEW", "View holidays"],
   ["HOLIDAY_MANAGE", "Manage holidays"],
   ["ANALYTICS_VIEW", "View reports and analytics"],

@@ -57,3 +57,16 @@
 html[data-font-scale="small"] { font-size: 14px; }
 html[data-font-scale="normal"] { font-size: 16px; }
 html[data-font-scale="large"] { font-size: 18px; }
+
+
+/* Global, low-distraction feedback messages. */
+.payrollpro-toast {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.dark .payrollpro-toast {
+  background: #0f172a !important;
+  color: #e2e8f0 !important;
+  border-color: rgba(100, 116, 139, 0.45) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35) !important;
+}

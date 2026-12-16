@@ -12,6 +12,7 @@ export default function EmployeeDetailPage() {
   const canEdit = hasPermission('EMPLOYEE_EDIT');
   const canLinkAccount = hasRole('ADMIN', 'HR') && hasPermission('EMPLOYEE_EDIT');
   const canManageEmployment = hasRole('ADMIN', 'HR');
+  const canViewMembershipIds = hasRole('ADMIN') || hasPermission('PAYROLL_CONFIG_VIEW');
   const [emp, setEmp] = useState(null);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
@@ -184,6 +185,10 @@ export default function EmployeeDetailPage() {
               <dt className="text-slate-500">Designation</dt><dd>{emp.designation?.title || '—'}</dd>
               <dt className="text-slate-500">Branch</dt><dd>{emp.branch?.name || '—'}</dd>
             </dl>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 lg:col-span-2">
+            <div><h2 className="font-semibold">Statutory scheme assignments</h2><p className="text-xs text-slate-500">Applicability, independent review status and effective dates. Rejected/returned reasons remain visible to authorized employee-record viewers.</p></div>
+            <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-left text-sm"><thead className="border-b text-xs text-slate-500"><tr><th className="py-2">Scheme</th><th>Applicability</th><th>Review</th><th>Effective period</th><th>Membership ID</th><th>Review note</th></tr></thead><tbody>{(emp.statutoryEnrollments || []).map((row) => <tr key={row.id} className="border-b"><td className="py-2">{row.scheme}</td><td>{row.status}</td><td><span className={`inline-flex rounded-full px-2 py-1 text-xs font-medium ${row.reviewStatus === 'REJECTED' ? 'bg-rose-100 text-rose-800' : row.reviewStatus === 'RETURNED' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'}`}>{row.reviewStatus}</span></td><td>{new Date(row.effectiveFrom).toLocaleDateString()} – {row.effectiveTo ? new Date(row.effectiveTo).toLocaleDateString() : 'Open-ended'}</td><td>{canViewMembershipIds ? (row.externalId || '—') : 'Restricted'}</td><td className="max-w-xs text-xs text-slate-600">{row.reviewStatus === 'REJECTED' ? `Rejected: ${row.returnNotes || row.reason || 'No reviewer note supplied'}` : row.returnNotes || row.reason || '—'}</td></tr>)}{!(emp.statutoryEnrollments || []).length && <tr><td colSpan={6} className="py-4 text-center text-slate-400">No statutory scheme assignments recorded.</td></tr>}</tbody></table></div>
           </div>
           {emp.salary && (
             <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3 lg:col-span-2">

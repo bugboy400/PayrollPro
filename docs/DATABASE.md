@@ -64,3 +64,16 @@ User ── ApprovalRequest
 ## Indexing
 
 High-volume paths have indexes for employee status, department, branch, attendance dates, employee/date, employee/status leave queries and payroll employee relationships.
+
+## Additive migration — 2026-12-15
+
+`20261215120000_adjustments_deductions_reporting_email` adds:
+
+- `EmployeeDeductionRule`
+- `EmployeeDeductionAssignment`
+- `PayrollRecordDeduction`
+- `PayrollAdjustment`
+- `PayrollAdjustmentEvent`
+- `PayrollRecord.adjustmentVersion` and `PayrollAdjustment.recoveredAmount` (the amount reserved/allocated into later payroll runs)
+
+The migration preserves existing payroll records. Approved adjustments are stored as signed `impactAmount` ledger entries; the original payroll record net is not changed. Employee deduction calculations are persisted as separate payroll record deduction lines with JSON calculation snapshots.
