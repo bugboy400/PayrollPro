@@ -51,11 +51,8 @@ model User {
   userPermissions             UserPermission[]
   preference                  UserPreference?
   initiatedPayments           PaymentRecord[]           @relation("PaymentInitiatedBy")
-  initiatedPaymentBatches     PaymentBatch[]            @relation("PaymentBatchInitiatedBy")
-  uploadedPaymentBatchEvidence PaymentBatchEvidence[]    @relation("PaymentBatchEvidenceUploadedBy")
   verifiedPayments            PaymentRecord[]           @relation("PaymentVerifiedBy")
   confirmedPayments           PaymentRecord[]           @relation("PaymentConfirmedBy")
-  reconciledPayments          PaymentRecord[]           @relation("PaymentReconciledBy")
   paymentEvents               PaymentEvent[]
   reviewedPaymentDisputes     PaymentDispute[]          @relation("PaymentDisputeReviewer")
   accountLinkRequests         AccountLinkRequest[]      @relation("AccountLinkRequester")
@@ -547,7 +544,6 @@ model PayrollPeriod {
   adminApprovedBy     User?           @relation("PayrollAdminApprover", fields: [adminApprovedById], references: [id])
   hrApprovedBy        User?           @relation("PayrollHRApprover", fields: [hrApprovedById], references: [id])
   records             PayrollRecord[]
-  paymentBatches      PaymentBatch[]
 
   @@unique([year, month])
   @@index([status])
@@ -752,7 +748,6 @@ enum PaymentMethod {
 enum PaymentEvidenceType {
   EMPLOYER
   EMPLOYEE_RECEIPT
-  RECONCILIATION
 }
 
 enum PayrollExceptionAction {
@@ -821,24 +816,12 @@ model PaymentRecord {
   confirmedById       Int?
   employeeConfirmedAt DateTime?
   reconciledAt        DateTime?
-  batchId             Int?
-  replacementOfId     Int?
-  cashDisbursement    Json?
-  cashAcknowledgment  Json?
-  reconciliationReference String?
-  reconciledById      Int?
-  verificationChecks Json?
-  verificationNote   String?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
   payrollRecord       PayrollRecord     @relation(fields: [payrollRecordId], references: [id], onDelete: Restrict)
   initiatedBy         User              @relation("PaymentInitiatedBy", fields: [initiatedById], references: [id])
   verifiedBy          User?             @relation("PaymentVerifiedBy", fields: [verifiedById], references: [id])
   confirmedBy         User?             @relation("PaymentConfirmedBy", fields: [confirmedById], references: [id])
-  batch               PaymentBatch?     @relation(fields: [batchId], references: [id], onDelete: SetNull)
-  replacementOf       PaymentRecord?    @relation("PaymentReplacement", fields: [replacementOfId], references: [id], onDelete: Restrict)
-  replacements        PaymentRecord[]   @relation("PaymentReplacement")
-  reconciledBy        User?             @relation("PaymentReconciledBy", fields: [reconciledById], references: [id])
   evidence            PaymentEvidence[]
   events              PaymentEvent[]
   disputes            PaymentDispute[]
@@ -846,38 +829,6 @@ model PaymentRecord {
   @@index([payrollRecordId, status])
   @@index([status, paymentDate])
   @@index([transactionRef])
-  @@index([batchId])
-  @@index([replacementOfId])
-}
-
-model PaymentBatch {
-  id            Int                    @id @default(autoincrement())
-  payrollPeriodId Int
-  reference     String?
-  notes         String?
-  initiatedById Int
-  createdAt     DateTime               @default(now())
-  updatedAt     DateTime               @updatedAt
-  payrollPeriod PayrollPeriod          @relation(fields: [payrollPeriodId], references: [id], onDelete: Restrict)
-  initiatedBy   User                   @relation("PaymentBatchInitiatedBy", fields: [initiatedById], references: [id])
-  payments      PaymentRecord[]
-  evidence      PaymentBatchEvidence[]
-  @@index([payrollPeriodId, createdAt])
-  @@index([reference])
-}
-
-model PaymentBatchEvidence {
-  id           Int      @id @default(autoincrement())
-  batchId      Int
-  fileUrl      String
-  fileName     String
-  mimeType     String
-  uploadedById Int
-  isCurrent    Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  batch        PaymentBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  uploadedBy   User     @relation("PaymentBatchEvidenceUploadedBy", fields: [uploadedById], references: [id])
-  @@index([batchId, isCurrent])
 }
 
 model PaymentEvidence {

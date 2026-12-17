@@ -6,14 +6,14 @@ import { isValidEmail } from '../../lib/format';
 export default function UsersPage() {
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState({ email: '', role: 'HR' });
+  const [roleDrafts, setRoleDrafts] = useState({});
+  const [savingRoleId, setSavingRoleId] = useState(null);
 
   const load = () => {
     setLoading(true);
     api
       .get('/users')
-      .then(({ data }) => setUsers(Array.isArray(data) ? data : []))
+      .then(({ data }) => { const rows = Array.isArray(data) ? data : []; setUsers(rows); setRoleDrafts(Object.fromEntries(rows.map((u) => [u.id, u.role]))); })
       .catch((err) => toast.error(getError(err)))
       .finally(() => setLoading(false));
   };
@@ -22,23 +22,6 @@ export default function UsersPage() {
     load();
   }, []);
 
-  const create = async (e) => {
-    e.preventDefault();
-    if (!isValidEmail(form.email)) { toast.error('Enter a correctly formatted email address. Check the domain spelling (for example, gmail.com).'); return; }
-    try {
-      const { data } = await api.post('/users', { ...form, email: form.email.trim().toLowerCase() });
-      toast.success(
-        data.activationToken
-          ? `Account created. Dev activation token: ${data.activationToken}`
-          : 'Account created. Activation email sent.'
-      );
-      setShowForm(false);
-      setForm({ email: '', role: 'HR' });
-      load();
-    } catch (err) {
-      toast.error(getError(err));
-    }
-  };
 
   const toggleStatus = async (id, isActive) => {
     try {
@@ -50,49 +33,31 @@ export default function UsersPage() {
     }
   };
 
+  const saveRole = async (user) => {
+    const role = roleDrafts[user.id];
+    if (!role) return;
+    setSavingRoleId(user.id);
+    try {
+      const { data } = await api.patch(`/users/${user.id}/role`, { role });
+      toast.success(data?.message || 'Role access synchronized. Sign in again to refresh the workspace.');
+      load();
+    } catch (err) {
+      toast.error(getError(err));
+      setRoleDrafts((current) => ({ ...current, [user.id]: user.role }));
+    } finally {
+      setSavingRoleId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold">Users & Accounts</h1>
-          <p className="text-sm text-slate-500">Admin, HR and Payroll Manager accounts only</p>
+          <p className="text-sm text-slate-500">Manage existing accounts. New employee accounts are created automatically from the Employees section.</p>
         </div>
-        <button className="btn-primary" onClick={() => setShowForm(!showForm)}>
-          {showForm ? 'Cancel' : 'Create account'}
-        </button>
       </div>
 
-      {showForm && (
-        <form onSubmit={create} className="card flex flex-wrap items-end gap-4">
-          <div className="flex-1 min-w-[200px]">
-            <label className="label">Email</label>
-            <input
-              type="email"
-              className="input"
-              value={form.email}
-              onChange={(e) => setForm({ ...form, email: e.target.value })}
-              required
-              maxLength={254}
-            />
-            <p className="mt-1 text-xs text-slate-500">Suggestion: double-check the domain spelling. A valid-looking address still needs email verification.</p>
-          </div>
-          <div>
-            <label className="label">Role</label>
-            <select
-              className="input"
-              value={form.role}
-              onChange={(e) => setForm({ ...form, role: e.target.value })}
-            >
-              <option value="ADMIN">Admin</option>
-              <option value="HR">HR</option>
-              <option value="PAYROLL_MANAGER">Payroll Manager</option>
-            </select>
-          </div>
-          <button type="submit" className="btn-primary">
-            Create
-          </button>
-        </form>
-      )}
 
       <div className="card overflow-hidden p-0">
         <table className="w-full text-left text-sm">
@@ -117,7 +82,22 @@ export default function UsersPage() {
               users.map((u) => (
                 <tr key={u.id}>
                   <td className="px-4 py-3">{u.email}</td>
-                  <td className="px-4 py-3">{u.role?.replace('_', ' ')}</td>
+                  <td className="px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>{u.role?.replaceAll('_', ' ')}</span>
+                      {u.employee && u.role !== 'ADMIN' && (
+                        <>
+                          <select aria-label={`Role for ${u.email}`} className="input min-w-[145px] py-1 text-xs" value={roleDrafts[u.id] || u.role} disabled={!u.activatedAt || !u.isActive || savingRoleId === u.id} onChange={(e) => setRoleDrafts((current) => ({ ...current, [u.id]: e.target.value }))}>
+                            <option value="EMPLOYEE">Employee</option>
+                            <option value="HR">HR</option>
+                            <option value="PAYROLL_MANAGER">Payroll Manager</option>
+                          </select>
+                          {(roleDrafts[u.id] !== u.role || ['HR', 'PAYROLL_MANAGER'].includes(roleDrafts[u.id] || u.role)) && <button type="button" className="btn-primary text-xs" disabled={savingRoleId === u.id} onClick={() => saveRole(u)}>{savingRoleId === u.id ? 'Saving…' : roleDrafts[u.id] !== u.role ? 'Save role' : 'Refresh access'}</button>}
+                        </>
+                      )}
+                    </div>
+                    {u.employee && <p className="mt-1 text-[11px] text-slate-500">Role assignment preserves this employee profile and code.</p>}
+                  </td>
                   <td className="px-4 py-3">
                     {u.employee
                       ? `${u.employee.employeeCode} — ${u.employee.firstName} ${u.employee.lastName}`
@@ -126,12 +106,12 @@ export default function UsersPage() {
                   <td className="px-4 py-3">
                     <span
                       className={`badge ${
-                        u.isActive
-                          ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300'
-                          : 'bg-slate-100 text-slate-600'
+                        !u.activatedAt
+                          ? 'bg-amber-100 text-amber-800'
+                          : u.isActive ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300' : 'bg-slate-100 text-slate-600'
                       }`}
                     >
-                      {u.isActive ? 'Active' : 'Inactive'}
+                      {!u.activatedAt ? 'Pending verification' : u.isActive ? 'Active' : 'Inactive'}
                     </span>
                   </td>
                   <td className="px-4 py-3"><span className={`badge ${u.activatedAt ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>{u.activatedAt ? 'Verified' : 'Pending verification'}</span></td>

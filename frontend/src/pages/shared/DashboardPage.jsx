@@ -31,7 +31,7 @@ const periodLabel = (period) => period
   : 'No payroll period';
 
 export default function DashboardPage() {
-  const { user } = useAuth();
+  const { user, hasAnyPermission } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -59,9 +59,10 @@ export default function DashboardPage() {
   const employee = data?.employee || {};
   const latestPayroll = employee.lastPayroll;
   const latestPeriod = data?.payroll?.latestPeriod || data?.period;
+  const employeeSelfService = role === 'EMPLOYEE' && !hasAnyPermission('EMPLOYEE_CREATE', 'EMPLOYEE_EDIT', 'SALARY_EDIT', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK', 'LEAVE_MANAGE', 'LEAVE_APPROVE', 'OVERTIME_MANAGE', 'PAYMENT_INITIATE', 'PAYMENT_VERIFY', 'PAYMENT_RECONCILE', 'REPORT_VIEW_ALL', 'REPORT_VIEW_ASSIGNED', 'REPORT_ASSIGN', 'REPORT_UPDATE', 'REPORT_RESOLVE', 'REPORT_CLOSE', 'HOLIDAY_MANAGE', 'PAYROLL_CONFIG_MANAGE', 'TAX_RULES_MANAGE', 'STATUTORY_RULES_MANAGE', 'SCHEME_ASSIGNMENTS_MANAGE', 'EMPLOYER_CONTRIBUTIONS_MANAGE', 'TAX_DECLARATIONS_REVIEW');
 
   const cards = useMemo(() => {
-    if (role === 'EMPLOYEE') {
+    if (employeeSelfService) {
       return [
         { title: 'Leave Balance', value: employee.leaveBalance == null ? null : `${Number(employee.leaveBalance).toLocaleString()} days`, icon: CalendarDays, subtitle: `${Number(employee.leaveUsed || 0).toLocaleString()} days used this year`, emptyLabel: 'Not available' },
         { title: 'Latest Payroll', value: latestPayroll?.period ? periodLabel(latestPayroll.period) : null, icon: FileText, subtitle: latestPayroll?.period?.status || 'No processed payroll', emptyLabel: 'No payroll record' },
@@ -98,7 +99,7 @@ export default function DashboardPage() {
       );
     }
     return common;
-  }, [role, data, employee, latestPayroll, latestPeriod]);
+  }, [role, data, employee, latestPayroll, latestPeriod, employeeSelfService]);
 
   if (loading) {
     return <div className="flex h-64 items-center justify-center"><div className="h-8 w-8 animate-spin rounded-full border-4 border-brand-200 border-t-brand-600" /></div>;
@@ -119,7 +120,7 @@ export default function DashboardPage() {
         {cards.map((card) => <StatCard key={card.title} {...card} />)}
       </div>
 
-      {role === 'EMPLOYEE' && latestPayroll && (
+      {employeeSelfService && latestPayroll && (
         <section className="card space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

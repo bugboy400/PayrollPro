@@ -5,6 +5,7 @@ import LoginPage from './pages/auth/LoginPage';
 import SetupPage from './pages/auth/SetupPage';
 import ForgotPasswordPage from './pages/auth/ForgotPasswordPage';
 import ResetPasswordPage from './pages/auth/ResetPasswordPage';
+import VerifyEmailPage from './pages/auth/VerifyEmailPage';
 import DashboardPage from './pages/shared/DashboardPage';
 import EmployeesPage from './pages/shared/EmployeesPage';
 import EmployeeDetailPage from './pages/shared/EmployeeDetailPage';
@@ -37,7 +38,7 @@ function Protected({ children, roles, permissions }) {
   const { user, loading, hasRole, hasAnyPermission } = useAuth();
   if (loading) return <LoadingScreen />;
   if (!user) return <Navigate to="/login" replace />;
-  if (roles && !hasRole(...roles)) return <Navigate to="/" replace />;
+  if (roles && !hasRole(...roles) && (!permissions || !hasAnyPermission(...permissions))) return <Navigate to="/" replace />;
   if (permissions && !hasAnyPermission(...permissions)) return <Navigate to="/" replace />;
   return children;
 }
@@ -56,6 +57,7 @@ export default function App() {
       <Route path="/login" element={<PublicOnly><LoginPage /></PublicOnly>} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
       <Route path="/reset-password" element={<ResetPasswordPage />} />
+      <Route path="/verify-email" element={<VerifyEmailPage />} />
 
       <Route element={<Protected><AppLayout /></Protected>}>
         <Route index element={<DashboardPage />} />

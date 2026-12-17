@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import api, { getError } from '../../api/client';
@@ -9,6 +9,7 @@ export default function VerifyEmailPage() {
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(true);
   const token = params.get('token') || '';
+  const verificationRequest = useRef({ token: '', promise: null });
 
   useEffect(() => {
     let alive = true;
@@ -18,7 +19,10 @@ export default function VerifyEmailPage() {
       setBusy(false);
       return () => { alive = false; };
     }
-    api.post('/auth/verify-email', { token })
+    if (verificationRequest.current.token !== token || !verificationRequest.current.promise) {
+      verificationRequest.current = { token, promise: api.post('/auth/verify-email', { token }) };
+    }
+    verificationRequest.current.promise
       .then(({ data }) => {
         if (!alive) return;
         setStatus(data.message || 'Email verified successfully. You can now sign in.');

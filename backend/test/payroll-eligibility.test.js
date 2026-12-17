@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { partitionRegularPayrollEmployees, validatePayrollEmployeeSelection } from "../src/lib/payroll-eligibility.js";
+import { partitionRegularPayrollEmployees, selectUnprocessedPayrollEmployees, validatePayrollEmployeeSelection } from "../src/lib/payroll-eligibility.js";
 
 test("inactive linked login accounts are blocked without changing employment status", () => {
   const employees = [
@@ -19,4 +19,9 @@ test("selection must contain at least one currently eligible employee", () => {
   assert.equal(validatePayrollEmployeeSelection([], [1]).valid, false);
   assert.equal(validatePayrollEmployeeSelection([2], [1]).valid, false);
   assert.deepEqual(validatePayrollEmployeeSelection([1, "1"], [1]), { valid: true, employeeIds: [1] });
+});
+
+test("incremental payroll batches select only employees without an existing period record", () => {
+  assert.deepEqual(selectUnprocessedPayrollEmployees([1, 2, 3, 4], [1]), [2, 3, 4]);
+  assert.deepEqual(selectUnprocessedPayrollEmployees([1, 2], [1, 2]), []);
 });

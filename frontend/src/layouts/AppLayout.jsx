@@ -32,7 +32,7 @@ const primaryNav = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, always: true },
   { to: '/employees', label: 'Employees', icon: Users, permissions: ['EMPLOYEE_VIEW', 'EMPLOYEE_CREATE', 'EMPLOYEE_EDIT'] },
   { to: '/time-leave', label: 'Time & Leave', icon: Calendar, permissions: ['ATTENDANCE_VIEW', 'ATTENDANCE_EDIT', 'LEAVE_VIEW', 'LEAVE_REQUEST', 'LEAVE_MANAGE', 'LEAVE_APPROVE', 'OVERTIME_VIEW', 'OVERTIME_REQUEST', 'OVERTIME_MANAGE'] },
-  { to: '/salary', label: 'Salary', icon: Wallet, permissions: ['SALARY_VIEW', 'SALARY_EDIT'], managementOnly: true },
+  { to: '/salary', label: 'Salary', icon: Wallet, permissions: ['SALARY_VIEW', 'SALARY_EDIT'] },
   { to: '/payroll', label: 'Payroll', icon: FileText, permissions: ['PAYROLL_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK', 'PAYSLIP_VIEW', 'PAYMENT_VIEW'] },
   { to: '/payroll-controls', label: 'Payroll Adjustments & Deductions', icon: ClipboardList, permissions: ['PAYROLL_CONFIG_VIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE'] },
   { to: '/configuration-changes', label: 'Configuration Changes', icon: ShieldCheck, permissions: ['TAX_RULES_MANAGE', 'TAX_RULES_REVIEW', 'STATUTORY_RULES_MANAGE', 'STATUTORY_RULES_REVIEW', 'SCHEME_ASSIGNMENTS_MANAGE', 'SCHEME_ASSIGNMENTS_REVIEW', 'PAYROLL_PROCESS', 'PAYROLL_APPROVE'] },
@@ -193,7 +193,7 @@ export default function AppLayout() {
     navigate('/login');
   };
 
-  const visible = primaryNav.filter((item) => (!item.managementOnly || !hasRole('EMPLOYEE')) && (item.always || hasAnyPermission(...(item.permissions || []))));
+  const visible = primaryNav.filter((item) => item.always || hasAnyPermission(...(item.permissions || [])));
   const getNavCount = (to) => to === '/time-leave' ? (workCounts.attendance || 0) + (workCounts.leave || 0) + (workCounts.overtime || 0) : to === '/payroll' ? (hasRole('EMPLOYEE') ? workCounts.myPay || 0 : (workCounts.payroll || 0) + (workCounts.payments || 0)) : to === '/salary' ? workCounts.salary || 0 : to === '/reports' ? workCounts.reports || 0 : 0;
 
   const displayName = user?.employee
@@ -262,7 +262,7 @@ export default function AppLayout() {
               }
             >
               <item.icon className="h-[18px] w-[18px] shrink-0 opacity-80" />
-              <span className="min-w-0 flex-1 truncate">{hasRole('EMPLOYEE') && item.to === '/payroll' ? 'My Pay' : item.label}</span>
+              <span className="min-w-0 flex-1 truncate">{hasRole('EMPLOYEE') && item.to === '/payroll' && !hasAnyPermission('PAYROLL_PROCESS', 'PAYROLL_APPROVE', 'PAYROLL_PAY', 'PAYROLL_LOCK') ? 'My Pay' : item.label}</span>
               {Number(getNavCount(item.to) || 0) > 0 && <span className="min-w-[20px] rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[10px] font-semibold text-white">{getNavCount(item.to)}</span>}
             </NavLink>
           ))}

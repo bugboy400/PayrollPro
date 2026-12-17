@@ -22,3 +22,9 @@ export function validatePayrollEmployeeSelection(selectedIds, eligibleIds) {
   if (normalized.some((id) => !allowed.has(id))) return { valid: false, reason: "One or more selected employees are not eligible for regular payroll. Refresh the preflight and review their employment and login-account status." };
   return { valid: true, employeeIds: normalized };
 }
+
+/** Return only selected employees without an existing record in this payroll period. */
+export function selectUnprocessedPayrollEmployees(selectedIds = [], existingIds = []) {
+  const alreadyProcessed = new Set(existingIds.map(Number));
+  return selectedIds.map(Number).filter((id) => !alreadyProcessed.has(id));
+}

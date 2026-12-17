@@ -13,6 +13,8 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [show, setShow] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [showResend, setShowResend] = useState(false);
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
@@ -43,9 +45,27 @@ export default function LoginPage() {
         navigate('/');
       }
     } catch (err) {
-      toast.error(getError(err));
+      const message = getError(err);
+      const needsVerification = err.response?.status === 403 && message.toLowerCase().includes('email verification');
+      setShowResend(needsVerification);
+      toast.error(message);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setResending(true);
+    try {
+      const { data } = await api.post('/auth/resend-verification', {
+        email: email.trim().toLowerCase(),
+        password,
+      });
+      toast.success(data.message || 'If verification is still required, a new email has been sent.');
+    } catch (err) {
+      toast.error(getError(err));
+    } finally {
+      setResending(false);
     }
   };
 
@@ -89,7 +109,7 @@ export default function LoginPage() {
                 type="email"
                 className="input"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => { setEmail(e.target.value); setShowResend(false); }}
                 required
                 autoComplete="email"
                 placeholder="you@company.com"
@@ -102,7 +122,7 @@ export default function LoginPage() {
                   type={show ? 'text' : 'password'}
                   className="input pr-10"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => { setPassword(e.target.value); setShowResend(false); }}
                   required
                   autoComplete="current-password"
                   placeholder="••••••••"
@@ -123,9 +143,20 @@ export default function LoginPage() {
               </Link>
             </div>
 
-            <button type="submit" disabled={loading} className="btn-primary w-full py-2.5">
+            <button type="submit" disabled={loading || resending} className="btn-primary w-full py-2.5">
               {loading ? 'Signing in…' : 'Sign in'}
             </button>
+
+            {showResend && (
+              <button
+                type="button"
+                onClick={handleResendVerification}
+                disabled={resending || loading || !email.trim() || !password}
+                className="w-full rounded-lg border border-brand-300 px-4 py-2.5 text-sm font-medium text-brand-700 hover:bg-brand-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-brand-700 dark:text-brand-300 dark:hover:bg-slate-800"
+              >
+                {resending ? 'Sending verification email…' : 'Resend verification email'}
+              </button>
+            )}
           </form>
         </div>
       </div>

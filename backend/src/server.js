@@ -11,9 +11,7 @@ import { resolvePermissionCodes } from "./lib/permissions.js";
 import { isMakerCheckerConflict } from "./lib/maker-checker.js";
 import { createActionAttemptMiddleware } from "./lib/action-attempt-middleware.js";
 import { getPayrollRecalculationBlock } from "./lib/payroll-recalculation-guard.js";
-import { partitionRegularPayrollEmployees, validatePayrollEmployeeSelection } from "./lib/payroll-eligibility.js";
 import { calculatePaymentBalance, canReversePayment, canReconcilePayment, canVerifyPayment, isPaymentSettledForPayroll, disputeOutcomeStatus, emailRetryPlan } from "./lib/payment-lifecycle.js";
-import { canAuthorizePaymentReversal, canEditPaymentReference, validatePaymentVerificationChecks } from "./lib/payment-controls.js";
 import { buildPayrollRecordWhere, buildReportWhere } from "./lib/data-scope.js";
 import { applyPayrollDeductionLines, adjustmentImpact } from "./lib/deductions.js";
 import { getFiscalYearLabel } from "./lib/fiscal-year.js";
@@ -21,6 +19,7 @@ import { buildStatutoryOverlapWhere } from "./lib/statutory-overlap.js";
 import { resolveStatutoryApplicability } from "./lib/statutory-applicability.js";
 import { validateStatutoryChangeWindow } from "./lib/statutory-review-cycle.js";
 import { buildXlsx } from "./lib/xlsx.js";
+import { generateEmployeeCode } from "./lib/employee-code.js";
 import { normalizeEmail, validateEmail, normalizeNepalPhone, validateNepalPan, parseNonNegativeAmount, parseStrictDate, validateDateRange, validatePercentage, validateEmployeeCode, validateBankAccountNumber, findOversizedText, formatNepalNumber, trimRequestStrings } from "./lib/validation.js";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -689,15 +688,12 @@ async function getPayrollPreflight(year, month) {
     ...(company.enableSSF === false ? [] : [StatutoryScheme.SSF]),
     ...(company.enableEPF === false ? [] : [StatutoryScheme.EPF]),
   ];
-  const workforce = await prisma.employee.findMany({
+  const employees = await prisma.employee.findMany({
     where: { status: "ACTIVE" },
-    select: { id: true, employeeCode: true, firstName: true, lastName: true, salary: true, status: true, user: { select: { id: true, isActive: true } } },
+    select: { id: true, employeeCode: true, firstName: true, lastName: true, salary: true },
     orderBy: { employeeCode: "asc" },
   });
-  // A disabled login is a security/access state, not an employment termination.
-  // It blocks automatic regular payroll inclusion until HR resolves the account.
-  const { eligible: employees, blocked: blockedAccountEmployees } = partitionRegularPayrollEmployees(workforce);
-  if (!employees.length) errors.push("No employees with an eligible login-account status are available for regular payroll. Review inactive accounts or use the controlled final-settlement process where applicable.");
+  if (!employees.length) errors.push("No active employees are available for this payroll period.");
   const missingSalary = employees.filter((employee) => !employee.salary);
   for (const employee of missingSalary) errors.push(`${employee.employeeCode}: salary structure is missing.`);
 
@@ -725,7 +721,7 @@ async function getPayrollPreflight(year, month) {
 
   let currentEnrollments = [];
   if (enabledSchemes.length) {
-    const employeeIds = workforce.map((employee) => employee.id);
+    const employeeIds = employees.map((employee) => employee.id);
     const periodStart = new Date(year, month - 1, 1);
     const periodEnd = new Date(year, month, 0);
     const enrollments = employeeIds.length ? await prisma.statutoryEnrollment.findMany({ where: { employeeId: { in: employeeIds }, scheme: { in: enabledSchemes }, effectiveFrom: { lte: periodStart }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: periodEnd } }] }, orderBy: { effectiveFrom: "desc" } }) : [];
@@ -760,20 +756,13 @@ async function getPayrollPreflight(year, month) {
     }),
     company.enableOtherEmployerContributions === false ? Promise.resolve([]) : prisma.otherEmployerContributionRule.findMany({ where: { isActive: true, isVerified: true, effectiveFrom: { lte: new Date(year, month - 1, 1) }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: new Date(year, month, 0) } }] }, select: { name: true, calculation: true, rate: true, fixedAmount: true } }),
   ]);
-  const employeeConfigurations = workforce.map((employee) => {
+  const employeeConfigurations = employees.map((employee) => {
     const current = currentEnrollments.filter((row) => row.employeeId === employee.id);
     const activeDeductions = deductionAssignments.filter((row) => row.employeeId === employee.id);
     const applicable = current.filter((row) => row.status === "APPLICABLE" && ["VERIFIED", "APPROVED"].includes(row.reviewStatus));
-    const accountStatus = !employee.user ? "NO_LOGIN" : employee.user.isActive ? "ACTIVE" : "INACTIVE";
-    const payrollEligible = accountStatus !== "INACTIVE";
     return {
-      employeeId: employee.id,
       employeeCode: employee.employeeCode,
       employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
-      employmentStatus: employee.status,
-      accountStatus,
-      payrollEligible,
-      exclusionReason: payrollEligible ? null : "Login account is inactive. HR must review/reactivate access or handle any final settlement separately.",
       salaryConfigured: Boolean(employee.salary),
       tax: company.enableIncomeTax === false ? "Disabled by company policy" : "Company verified schedule applies",
       statutory: applicable.length ? applicable.map((row) => `${row.scheme}: APPLICABLE · VERIFIED`) : current.map((row) => `${row.scheme}: ${row.status} · ${row.reviewStatus}`),
@@ -784,10 +773,7 @@ async function getPayrollPreflight(year, month) {
     ready: errors.length === 0,
     errors,
     summary: {
-      year, month, activeEmployees: workforce.length,
-      payrollEligibleEmployees: employees.length,
-      blockedInactiveAccounts: blockedAccountEmployees.length,
-      eligibleEmployeeIds: employees.map((employee) => employee.id),
+      year, month, activeEmployees: employees.length,
       employeesWithSalary: employees.length - missingSalary.length,
       incomeTaxEnabled: company.enableIncomeTax !== false,
       statutorySchemesEnabled: enabledSchemes,
@@ -1040,6 +1026,8 @@ app.post("/api/setup", async (req, res) => {
     }
 
     const hash = await passwordHash(password);
+    const activationToken = randomToken();
+    const activationUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}/verify-email?token=${activationToken}`;
 
     const result = await prisma.$transaction(async (tx) => {
       const admin = await tx.user.create({
@@ -1047,8 +1035,17 @@ app.post("/api/setup", async (req, res) => {
           email: normalizeEmail(email),
           passwordHash: hash,
           role: Role.ADMIN,
-          isActive: true,
-          activatedAt: new Date(),
+          isActive: false,
+          activatedAt: null,
+        },
+      });
+
+      await tx.passwordResetToken.create({
+        data: {
+          userId: admin.id,
+          tokenHash: hashToken(activationToken),
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+          type: PasswordTokenType.ACTIVATION,
         },
       });
 
@@ -1092,16 +1089,25 @@ app.post("/api/setup", async (req, res) => {
         },
       });
 
+      const emailSent = await sendSecurityEmail({
+        to: admin.email,
+        subject: "Verify your PayrollPro administrator email",
+        html: `<p>Your PayrollPro company account has been initialized.</p><p>Verify your administrator email address to activate access:</p><p><a href="${activationUrl}">Verify email and activate administrator account</a></p><p>This link expires in 24 hours. If you did not request this setup, ignore this email.</p>`,
+      });
+      if (!emailSent) throw new Error("SMTP is not configured; the administrator verification email could not be sent.");
+
       return admin;
     });
 
     await audit(req, "SYSTEM_INITIALIZED", "SYSTEM", result.id, {
       companyName,
+      emailVerificationRequired: true,
     });
 
     res.status(201).json({
-      message: "PayrollPro initialized successfully",
+      message: "PayrollPro initialized. Check the administrator email inbox and verify the address before signing in.",
       adminId: result.id,
+      emailVerificationRequired: true,
     });
   } catch (e) {
     console.error(e);
@@ -1111,7 +1117,9 @@ app.post("/api/setup", async (req, res) => {
       400,
       e.code === "P2002"
         ? "Email already exists"
-        : "Could not initialize PayrollPro",
+        : String(e.message || "").includes("SMTP") || String(e.message || "").includes("verification email")
+          ? "Could not send the administrator verification email. Check SMTP settings and retry setup."
+          : "Could not initialize PayrollPro",
     );
   }
 });
@@ -1538,6 +1546,15 @@ const loginAttemptLimiter = rateLimit({
   handler: (_req, res) => fail(res, 429, "Too many sign-in attempts for this account from this network. Wait 15 minutes before trying again."),
 });
 
+const resendVerificationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 3,
+  keyGenerator: (req) => `resend-verification:${ipKeyGenerator(req.ip || "127.0.0.1")}:${normalizeEmail(req.body?.email || "unknown").slice(0, 254)}`,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  handler: (_req, res) => fail(res, 429, "Too many verification requests. Please wait 15 minutes before trying again."),
+});
+
 app.post("/api/auth/login", loginAttemptLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -1563,14 +1580,11 @@ app.post("/api/auth/login", loginAttemptLimiter, async (req, res) => {
       },
     });
 
-    if (
-      !user ||
-      !user.isActive ||
-      !(await bcrypt.compare(password, user.passwordHash))
-    ) {
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
       return fail(res, 401, "Invalid credentials");
     }
-    if (!user.activatedAt) return fail(res, 403, "Email verification is required. Open the activation link sent to your email address, then set your password before signing in.");
+    if (!user.activatedAt) return fail(res, 403, "Email verification is required. Open the verification link sent to your email address before signing in.");
+    if (!user.isActive) return fail(res, 403, "This account is inactive. Contact your administrator.");
 
     const rawSession = randomToken();
 
@@ -1618,6 +1632,86 @@ app.post("/api/auth/login", loginAttemptLimiter, async (req, res) => {
   } catch (e) {
     console.error(e);
     fail(res, 500, "Login failed");
+  }
+});
+
+app.post("/api/auth/resend-verification", resendVerificationLimiter, async (req, res) => {
+  const response = {
+    message: "If the credentials match an account that still needs email verification, a new verification email has been sent.",
+  };
+  let createdTokenId = null;
+
+  try {
+    const email = normalizeEmail(req.body?.email || "");
+    const password = String(req.body?.password || "");
+    if (!email || !password || password.length > 1024) return res.json(response);
+
+    const emailCheck = validateEmail(email);
+    if (!emailCheck.valid) return res.json(response);
+
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: {
+        id: true,
+        email: true,
+        passwordHash: true,
+        activatedAt: true,
+        employeeId: true,
+      },
+    });
+
+    if (!user || user.activatedAt || !(await bcrypt.compare(password, user.passwordHash))) {
+      return res.json(response);
+    }
+
+    const rawToken = randomToken();
+    const token = await prisma.passwordResetToken.create({
+      data: {
+        userId: user.id,
+        tokenHash: hashToken(rawToken),
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        type: PasswordTokenType.ACTIVATION,
+      },
+      select: { id: true },
+    });
+    createdTokenId = token.id;
+
+    // Employees and linked HR/Payroll accounts must set their initial password;
+    // the first Admin only needs to verify the email used during system setup.
+    const clientUrl = (process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "");
+    const activationPath = user.employeeId ? "/reset-password" : "/verify-email";
+    const activationUrl = `${clientUrl}${activationPath}?token=${rawToken}`;
+    const emailSent = await sendSecurityEmail({
+      to: user.email,
+      subject: "Verify your PayrollPro email",
+      html: `<div style="font-family:Arial,sans-serif"><h2>Verify your PayrollPro email</h2><p>A request was made to resend your account activation link.</p><p><a href="${activationUrl}">Verify email and activate your account</a></p><p>This link expires in 24 hours. If you did not request this, you can safely ignore this email.</p></div>`,
+    });
+
+    if (!emailSent) {
+      await prisma.passwordResetToken.deleteMany({ where: { id: createdTokenId } });
+      createdTokenId = null;
+      return res.json(response);
+    }
+
+    // Keep the previous link valid unless delivery of the replacement succeeded.
+    await prisma.passwordResetToken.updateMany({
+      where: {
+        userId: user.id,
+        type: PasswordTokenType.ACTIVATION,
+        usedAt: null,
+        id: { not: createdTokenId },
+      },
+      data: { usedAt: new Date() },
+    });
+    createdTokenId = null;
+    return res.json(response);
+  } catch (error) {
+    console.error("Public verification email resend failed:", error);
+    if (createdTokenId !== null) {
+      await prisma.passwordResetToken.deleteMany({ where: { id: createdTokenId } })
+        .catch((cleanupError) => console.error("Could not remove undelivered activation token:", cleanupError));
+    }
+    return res.json(response);
   }
 });
 
@@ -1737,6 +1831,40 @@ app.post("/api/auth/change-password", auth, async (req, res) => {
   }
 });
 
+app.post("/api/auth/verify-email", async (req, res) => {
+  try {
+    const raw = String(req.body.token || "");
+    if (raw.length < 32) return fail(res, 400, "A valid email verification token is required.");
+
+    const tokenHash = hashToken(raw);
+    const userId = await prisma.$transaction(async (tx) => {
+      const token = await tx.passwordResetToken.findUnique({ where: { tokenHash } });
+      if (!token || token.type !== PasswordTokenType.ACTIVATION || token.usedAt || token.expiresAt <= new Date()) {
+        throw new Error("Verification link is invalid, expired, or already used.");
+      }
+
+      await tx.user.update({
+        where: { id: token.userId },
+        data: { activatedAt: new Date(), isActive: true },
+      });
+      await tx.passwordResetToken.updateMany({
+        where: { userId: token.userId, type: PasswordTokenType.ACTIVATION, usedAt: null },
+        data: { usedAt: new Date() },
+      });
+      return token.userId;
+    });
+
+    await security(req, userId, "EMAIL_VERIFIED");
+    await audit(req, "EMAIL_VERIFIED", "USER", userId, {});
+    res.json({ message: "Email verified successfully. Your account is now active. You can sign in using the password you created during setup." });
+  } catch (e) {
+    const message = e.message === "Verification link is invalid, expired, or already used."
+      ? e.message
+      : "Could not verify email. Please request a new verification email.";
+    fail(res, 400, message);
+  }
+});
+
 app.post("/api/auth/forgot-password", async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
@@ -1755,20 +1883,23 @@ app.post("/api/auth/forgot-password", async (req, res) => {
       message: "If the account exists, a password reset has been initiated.",
     };
 
-    if (!user) {
+    // Password recovery is available only after email verification.
+    // Keep the same public response to avoid account enumeration.
+    if (!user || !user.activatedAt) {
       return res.json(response);
     }
 
     await prisma.passwordResetToken.deleteMany({
       where: {
         userId: user.id,
+        type: PasswordTokenType.PASSWORD_RESET,
         usedAt: null,
       },
     });
 
     const raw = crypto.randomBytes(32).toString("hex");
 
-    const tokenHash = crypto.createHash("sha256").update(raw).digest("hex");
+    const tokenHash = hashToken(raw);
 
     await prisma.passwordResetToken.create({
       data: {
@@ -1792,7 +1923,7 @@ app.post("/api/auth/forgot-password", async (req, res) => {
 
     const resetUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}/reset-password?token=${raw}`;
 
-    await sendSecurityEmail({
+    const emailSent = await sendSecurityEmail({
       to: user.email,
       subject: "PayrollPro password reset",
       html: `
@@ -1800,7 +1931,15 @@ app.post("/api/auth/forgot-password", async (req, res) => {
           <p><a href="${resetUrl}">Reset your password</a></p>
           <p>This link expires in 15 minutes and can only be used once.</p>
         `,
-    }).catch(() => {});
+    }).catch((emailError) => {
+      console.error("Password reset email delivery failed:", emailError);
+      return false;
+    });
+
+    if (!emailSent) {
+      await prisma.passwordResetToken.deleteMany({ where: { tokenHash } });
+      return res.json(response);
+    }
 
     if (process.env.NODE_ENV !== "production") {
       response.devResetToken = raw;
@@ -1832,7 +1971,24 @@ app.post("/api/auth/reset-password", async (req, res) => {
         },
       });
 
-      if (!token || token.usedAt || token.expiresAt <= new Date()) {
+      if (
+        !token ||
+        ![PasswordTokenType.ACTIVATION, PasswordTokenType.PASSWORD_RESET].includes(token.type) ||
+        token.usedAt ||
+        token.expiresAt <= new Date()
+      ) {
+        throw new Error("Reset token is invalid or expired");
+      }
+
+      const tokenUser = await tx.user.findUnique({
+        where: { id: token.userId },
+        select: { id: true, activatedAt: true, employeeId: true },
+      });
+      if (!tokenUser) throw new Error("Reset token is invalid or expired");
+      if (token.type === PasswordTokenType.PASSWORD_RESET && !tokenUser.activatedAt) {
+        throw new Error("Email verification is required before password recovery.");
+      }
+      if (token.type === PasswordTokenType.ACTIVATION && tokenUser.activatedAt) {
         throw new Error("Reset token is invalid or expired");
       }
 
@@ -1922,8 +2078,23 @@ app.get("/api/dashboard", auth, async (req, res) => {
         })
       : null;
 
-    // Employee dashboards are strictly scoped to the signed-in employee.
-    if (role === Role.EMPLOYEE) {
+    // A standard employee remains self-service scoped. Explicit management grants
+    // unlock the same organization dashboard capabilities used by HR/Payroll roles.
+    const employeeManagementCodes = [
+      "EMPLOYEE_CREATE", "EMPLOYEE_EDIT", "SALARY_EDIT", "PAYROLL_PROCESS", "PAYROLL_APPROVE",
+      "PAYROLL_PAY", "PAYROLL_LOCK", "LEAVE_MANAGE", "LEAVE_APPROVE", "OVERTIME_MANAGE",
+      "PAYMENT_INITIATE", "PAYMENT_VERIFY", "PAYMENT_RECONCILE", "REPORT_VIEW_ALL",
+      "REPORT_VIEW_ASSIGNED", "REPORT_ASSIGN", "REPORT_UPDATE", "REPORT_RESOLVE", "REPORT_CLOSE",
+      "HOLIDAY_MANAGE", "PAYROLL_CONFIG_MANAGE", "TAX_RULES_MANAGE", "STATUTORY_RULES_MANAGE",
+      "SCHEME_ASSIGNMENTS_MANAGE", "EMPLOYER_CONTRIBUTIONS_MANAGE", "TAX_DECLARATIONS_REVIEW",
+    ];
+    const employeeHasManagementAccess = role === Role.EMPLOYEE && await (async () => {
+      for (const code of employeeManagementCodes) if (await hasPermission(req.user.id, role, code)) return true;
+      return false;
+    })();
+
+    // Employee dashboards are strictly scoped unless explicit management access exists.
+    if (role === Role.EMPLOYEE && !employeeHasManagementAccess) {
       const employeeId = employeeUser?.employeeId;
       if (!employeeId) {
         return res.json({
@@ -2347,71 +2518,6 @@ app.patch(
    EMPLOYEES
 ========================================================= */
 
-function initialsFromName(firstName, lastName) {
-  const a = String(firstName || "")
-    .trim()
-    .charAt(0)
-    .toUpperCase();
-
-  const b = String(lastName || "")
-    .trim()
-    .charAt(0)
-    .toUpperCase();
-
-  return `${a}${b}`;
-}
-
-async function generateEmployeeCode(tx, departmentId, firstName, lastName) {
-  const department = await tx.department.findUnique({
-    where: {
-      id: departmentId,
-    },
-  });
-
-  if (!department) {
-    throw new Error("Department not found");
-  }
-
-  const number = department.nextEmployeeNo;
-
-  const initials = initialsFromName(firstName, lastName);
-
-  const base = `${department.code}-${String(number).padStart(
-    4,
-    "0",
-  )}-${initials}`;
-
-  let candidate = base;
-  let suffix = 2;
-
-  while (
-    await tx.employee.findUnique({
-      where: {
-        employeeCode: candidate,
-      },
-      select: {
-        id: true,
-      },
-    })
-  ) {
-    candidate = `${base}-${suffix}`;
-    suffix++;
-  }
-
-  await tx.department.update({
-    where: {
-      id: department.id,
-    },
-    data: {
-      nextEmployeeNo: {
-        increment: 1,
-      },
-    },
-  });
-
-  return candidate;
-}
-
 app.get("/api/employees", auth, anyPermission("EMPLOYEE_VIEW", "EMPLOYEE_CREATE", "EMPLOYEE_EDIT"), async (req, res) => {
   try {
     const q = String(req.query.q || "").trim();
@@ -2668,6 +2774,7 @@ app.post(
       });
       res.status(201).json({
         ...completeEmployee,
+        employeeCode: employee.employeeCode,
         account: result.accountLinkRequest
           ? { email: result.linkedUser.email, role: result.linkedUser.role, linked: false, linkRequestId: result.accountLinkRequest.id, linkStatus: "PENDING_ADMIN_REVIEW" }
           : { email: result.linkedUser.email, role: result.linkedUser.role, linked: true, activationToken: process.env.NODE_ENV === "production" ? undefined : result.rawActivationToken },
@@ -4746,10 +4853,8 @@ app.patch("/api/work-schedules/:id", auth, permission("HOLIDAY_MANAGE"), async (
 
 app.get("/api/salary", auth, anyPermission("SALARY_VIEW", "SALARY_EDIT"), async (req, res) => {
   try {
-    const canViewOrganizationSalary = [Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER].includes(req.user.role);
-    const where = canViewOrganizationSalary
-      ? {}
-      : { employeeId: req.user.employeeId || -1 };
+    const canViewOrganizationSalary = [Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER].includes(req.user.role)
+      || (req.user.role === Role.EMPLOYEE && await hasPermission(req.user.id, req.user.role, "SALARY_EDIT"));
 
     const employees = await prisma.employee.findMany({
       where: canViewOrganizationSalary ? {} : { id: req.user.employeeId || -1 },
@@ -4899,14 +5004,10 @@ app.get("/api/salary/changes/requests", auth, allow(Role.ADMIN, Role.HR, Role.PA
 app.put(
   "/api/salary/:employeeId",
   auth,
-  allow(Role.HR, Role.PAYROLL_MANAGER),
   permission("SALARY_EDIT"),
   async (req, res) => {
     try {
       const employeeId = num(req.params.employeeId);
-      if (req.user.role === Role.EMPLOYEE && !isEmployee(req, employeeId)) {
-        return fail(res, 403, "You may only request a change to your own salary structure");
-      }
       const employee = await prisma.employee.findUnique({ where: { id: employeeId }, select: { id: true, status: true } });
       if (!employee) return fail(res, 404, "Employee not found");
       const old = await prisma.salaryStructure.findUnique({ where: { employeeId } });
@@ -6175,10 +6276,6 @@ const processPayrollHandler = async (req, res) => {
       }
       const preflight = await getPayrollPreflight(year, month);
       if (!preflight.ready) return res.status(400).json({ message: "Please configure and independently verify all applicable payroll settings before processing this period.", errors: preflight.errors, preflight: preflight.summary });
-      const eligibleIds = preflight.summary.eligibleEmployeeIds || [];
-      const selection = validatePayrollEmployeeSelection(req.body.employeeIds ?? eligibleIds, eligibleIds);
-      if (!selection.valid) return fail(res, 409, selection.reason);
-      const requestedIds = selection.employeeIds;
       const existing = await prisma.payrollPeriod.findUnique({
         where: {
           year_month: {
@@ -6301,8 +6398,6 @@ const processPayrollHandler = async (req, res) => {
         prisma.employee.findMany({
           where: {
             status: "ACTIVE",
-            id: { in: requestedIds },
-            OR: [{ user: { is: null } }, { user: { is: { isActive: true } } }],
           },
           select: {
             id: true,
@@ -6799,9 +6894,7 @@ app.post(
       const exception = await consumePayrollException(req, "INITIATE_PAYMENT", period.year, period.month);
       if (!exception.ok) return fail(res, 403, exception.message);
       const created = [];
-      let paymentBatch = null;
       await prisma.$transaction(async (tx) => {
-        paymentBatch = await tx.paymentBatch.create({ data: { payrollPeriodId: period.id, reference: String(req.body.batchReference || req.body.transactionRef || "").trim() || null, notes: String(req.body.notes || "").trim() || null, initiatedById: req.user.id } });
         for (const record of selectedRecords) {
           const prior = await tx.paymentRecord.findMany({ where: { payrollRecordId: record.id, status: { notIn: [PaymentStatus.FAILED, PaymentStatus.REVERSED] } }, select: { amount: true } });
           const paidSoFar = prior.reduce((sum, item) => sum + Number(item.amount), 0);
@@ -6811,7 +6904,6 @@ app.post(
           const payment = await tx.paymentRecord.create({
             data: {
               payrollRecordId: record.id,
-              batchId: paymentBatch.id,
               amount: remaining,
               method,
               paymentDate,
@@ -6824,15 +6916,14 @@ app.post(
           });
           created.push(payment);
         }
-        if (!created.length) throw new Error("No outstanding employee balances were found for this payroll period");
       }, { isolationLevel: "Serializable" });
       if (!created.length) return fail(res, 409, "No outstanding employee balances were found for this payroll period");
       const createdRecordIds = new Set(created.map((payment) => payment.payrollRecordId));
       const employeeIds = selectedRecords.filter((record) => createdRecordIds.has(record.id)).map((record) => record.employeeId);
       const employeeUsers = await prisma.user.findMany({ where: { employeeId: { in: employeeIds } }, select: { id: true } });
       await Promise.all(employeeUsers.map((u) => notify(u.id, "Salary payment initiated", `A salary payment for ${period.year}-${String(period.month).padStart(2, "0")} has been initiated. It will be fully approved only after independent evidence verification and your receipt confirmation with evidence.`, "PAYMENT")));
-      await audit(req, "PAYMENT_BATCH_INITIATED", "PAYROLL", periodId, { batchId: paymentBatch.id, count: created.length, employeeIds, method, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null });
-      res.status(201).json({ message: "Payment batch initiated. Payroll is not marked paid until payments are verified.", batch: paymentBatch, paymentsCreated: created.length, payments: created });
+      await audit(req, "PAYMENT_BATCH_INITIATED", "PAYROLL", periodId, { count: created.length, employeeIds, method, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null });
+      res.status(201).json({ message: "Payment batch initiated. Payroll is not marked paid until payments are verified.", paymentsCreated: created.length, payments: created });
     } catch (e) {
       console.error("Payment batch initiation:", e);
       fail(res, 400, e.message || "Could not initiate payment batch");
@@ -6878,15 +6969,7 @@ app.post("/api/payroll-records/:id/payments", auth, permission("PAYROLL_PAY"), a
       const adjustedNet = Math.max(0, Number(current.net) + current.adjustments.reduce((sum, row) => sum + Number(row.impactAmount || 0), 0));
       const balance = calculatePaymentBalance(adjustedNet, prior);
       if (amount > balance.remaining) throw new Error(`Amount exceeds the remaining payable balance of NPR ${formatNepalNumber(balance.remaining, 2)}`);
-      let replacementOfId = null;
-      if (req.body.replacementForPaymentId) {
-        const original = await tx.paymentRecord.findUnique({ where: { id: num(req.body.replacementForPaymentId) } });
-        if (!original || original.payrollRecordId !== current.id || original.status !== PaymentStatus.REVERSED) throw new Error("A replacement must reference a reversed payment for the same employee and payroll period.");
-        const alreadyReplaced = await tx.paymentRecord.findFirst({ where: { replacementOfId: original.id }, select: { id: true } });
-        if (alreadyReplaced) throw new Error("A replacement payment is already linked to this reversed payment.");
-        replacementOfId = original.id;
-      }
-      const created = await tx.paymentRecord.create({ data: { payrollRecordId: current.id, amount, method, replacementOfId, paymentDate: req.body.paymentDate ? new Date(req.body.paymentDate) : new Date(), transactionRef: String(req.body.transactionRef || "").trim() || null, notes: String(req.body.notes || "").trim() || null, initiatedById: req.user.id, status: PaymentStatus.PROCESSING, events: { create: { actorId: req.user.id, action: replacementOfId ? "REPLACEMENT_PAYMENT_INITIATED" : "PARTIAL_PAYMENT_INITIATED", toStatus: PaymentStatus.PROCESSING, details: { amount, remainingBefore: balance.remaining, method, replacementOfId, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null } } } } });
+      const created = await tx.paymentRecord.create({ data: { payrollRecordId: current.id, amount, method, paymentDate: req.body.paymentDate ? new Date(req.body.paymentDate) : new Date(), transactionRef: String(req.body.transactionRef || "").trim() || null, notes: String(req.body.notes || "").trim() || null, initiatedById: req.user.id, status: PaymentStatus.PROCESSING, events: { create: { actorId: req.user.id, action: "PARTIAL_PAYMENT_INITIATED", toStatus: PaymentStatus.PROCESSING, details: { amount, remainingBefore: balance.remaining, method, emergencyAuthorizationId: exception.exceptionId || null, emergencyApprovedById: exception.approvedById || null } } } } });
       return { payment: created, remaining: balance.remaining };
     }, { isolationLevel: "Serializable" });
     const employeeUser = await prisma.user.findUnique({ where: { employeeId: record.employeeId }, select: { id: true } });
@@ -6902,40 +6985,9 @@ app.get("/api/payments", auth, allow(Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER, 
     const where = isStaff ? {} : { payrollRecord: { employeeId: req.user.employeeId || -1 } };
     if (req.query.periodId) where.payrollRecord = { ...(where.payrollRecord || {}), periodId: num(req.query.periodId) };
     if (req.query.status) where.status = req.query.status;
-    const rows = await prisma.paymentRecord.findMany({ where, include: { payrollRecord: { include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } }, period: true, payments: { select: { amount: true, status: true } } } }, evidence: true, batch: { include: { evidence: { where: { isCurrent: true } } } }, events: { orderBy: { createdAt: "asc" }, include: { actor: { select: { email: true, role: true } } } }, disputes: true, initiatedBy: { select: { email: true, role: true } }, verifiedBy: { select: { email: true, role: true } }, reconciledBy: { select: { email: true, role: true } }, replacementOf: { select: { id: true, status: true } }, replacements: { select: { id: true, status: true } } }, orderBy: { createdAt: "desc" }, take: 1000 });
-    res.json(isStaff ? rows : rows.map((row) => ({ ...row, batch: row.batch ? { ...row.batch, evidence: [] } : null })));
+    const rows = await prisma.paymentRecord.findMany({ where, include: { payrollRecord: { include: { employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } }, period: true, payments: { select: { amount: true, status: true } } } }, evidence: true, events: { orderBy: { createdAt: "asc" }, include: { actor: { select: { email: true, role: true } } } }, disputes: true, initiatedBy: { select: { email: true, role: true } }, verifiedBy: { select: { email: true, role: true } } }, orderBy: { createdAt: "desc" }, take: 1000 });
+    res.json(rows);
   } catch (e) { console.error(e); fail(res, 500, "Could not load payment records"); }
-});
-
-app.post("/api/payment-batches/:id/evidence", auth, paymentEvidenceUpload.single("evidence"), async (req, res) => {
-  try {
-    if (!req.file) return fail(res, 400, "Choose a PDF or image evidence file");
-    if (!hasAllowedFileSignature(req.file)) { fs.unlink(req.file.path, () => {}); return fail(res, 400, "The uploaded file content does not match its declared PDF/image type."); }
-    const batch = await prisma.paymentBatch.findUnique({ where: { id: num(req.params.id) }, include: { payments: { select: { initiatedById: true, status: true } } } });
-    if (!batch) { fs.unlink(req.file.path, () => {}); return fail(res, 404, "Payment batch not found"); }
-    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role) || batch.initiatedById !== req.user.id) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Only the batch initiator may upload shared employer evidence."); }
-    if (!batch.payments.length || batch.payments.some((payment) => [PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED, PaymentStatus.REVERSED].includes(payment.status))) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Shared batch evidence cannot be changed after a payment is confirmed, reconciled or reversed."); }
-    const evidence = await prisma.$transaction(async (tx) => {
-      await tx.paymentBatchEvidence.updateMany({ where: { batchId: batch.id, isCurrent: true }, data: { isCurrent: false } });
-      const created = await tx.paymentBatchEvidence.create({ data: { batchId: batch.id, fileUrl: path.basename(req.file.path), fileName: req.file.originalname, mimeType: req.file.mimetype, uploadedById: req.user.id } });
-      await tx.paymentRecord.updateMany({ where: { batchId: batch.id, status: PaymentStatus.VERIFIED }, data: { status: PaymentStatus.EVIDENCE_SUBMITTED, verifiedById: null, verifiedAt: null } });
-      await tx.paymentEvent.createMany({ data: batch.payments.map((payment) => ({ paymentId: payment.id, actorId: req.user.id, action: "BATCH_EMPLOYER_EVIDENCE_UPLOADED", fromStatus: payment.status, toStatus: payment.status === PaymentStatus.VERIFIED ? PaymentStatus.EVIDENCE_SUBMITTED : payment.status, details: { batchEvidenceId: created.id, fileName: created.fileName, previousVerificationInvalidated: payment.status === PaymentStatus.VERIFIED } })) });
-      return created;
-    });
-    await audit(req, "PAYMENT_BATCH_EVIDENCE_UPLOADED", "PAYMENT_BATCH", batch.id, { evidenceId: evidence.id, fileName: evidence.fileName });
-    res.status(201).json({ ...evidence, fileUrl: undefined });
-  } catch (e) { console.error(e); if (req.file?.path) fs.unlink(req.file.path, () => {}); fail(res, 400, "Could not upload shared batch evidence"); }
-});
-
-app.get("/api/payment-batches/:id/evidence/:evidenceId/download", auth, async (req, res) => {
-  try {
-    const evidence = await prisma.paymentBatchEvidence.findFirst({ where: { id: num(req.params.evidenceId), batchId: num(req.params.id) }, include: { batch: { include: { payments: { include: { payrollRecord: true } } } } } });
-    if (!evidence) return fail(res, 404, "Batch evidence not found");
-    if (req.user.role === Role.EMPLOYEE) return fail(res, 403, "Shared batch documents are restricted to authorized payroll and review staff to protect other employees' banking information.");
-    const filePath = path.join(privatePaymentDir, path.basename(evidence.fileUrl));
-    if (!fs.existsSync(filePath)) return fail(res, 404, "Evidence file is unavailable");
-    res.download(filePath, evidence.fileName);
-  } catch { fail(res, 500, "Could not download batch evidence"); }
 });
 
 app.post("/api/payments/:id/evidence", auth, paymentEvidenceUpload.single("evidence"), async (req, res) => {
@@ -6951,26 +7003,23 @@ app.post("/api/payments/:id/evidence", auth, paymentEvidenceUpload.single("evide
     } else if (evidenceType === "EMPLOYEE_RECEIPT") {
       if (req.user.role !== Role.EMPLOYEE || !req.user.employeeId || payment.payrollRecord.employeeId !== req.user.employeeId) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Only the employee receiving this payment may upload receipt evidence."); }
       if (payment.status !== PaymentStatus.VERIFIED) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Receipt evidence can only be uploaded after employer evidence has been independently verified."); }
-    } else if (evidenceType === "RECONCILIATION") {
-      if (!await hasPermission(req.user.id, req.user.role, "PAYMENT_RECONCILE")) { fs.unlink(req.file.path, () => {}); return fail(res, 403, "Payment reconciliation permission is required."); }
-      if (![PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED].includes(payment.status)) { fs.unlink(req.file.path, () => {}); return fail(res, 409, "Reconciliation documents can be uploaded only after employee receipt confirmation."); }
     } else { fs.unlink(req.file.path, () => {}); return fail(res, 400, "Unsupported evidence type."); }
     const evidence = await prisma.$transaction(async (tx) => {
       if (evidenceType === "EMPLOYER") {
         const stateChange = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: { in: [PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED, PaymentStatus.VERIFIED] } }, data: { status: PaymentStatus.EVIDENCE_SUBMITTED, verifiedById: null, verifiedAt: null } });
         if (stateChange.count !== 1) throw new Error("Payment was confirmed or changed while evidence was being uploaded. Refresh and try again.");
         await tx.paymentEvidence.updateMany({ where: { paymentId: payment.id, evidenceType: "EMPLOYEE_RECEIPT", isCurrent: true }, data: { isCurrent: false } });
-      } else if (evidenceType === "EMPLOYEE_RECEIPT") {
+      } else {
         const stillVerified = await tx.paymentRecord.findFirst({ where: { id: payment.id, status: PaymentStatus.VERIFIED }, select: { id: true } });
         if (!stillVerified) throw new Error("Payment verification changed. Refresh and upload receipt evidence again after verification.");
       }
       await tx.paymentEvidence.updateMany({ where: { paymentId: payment.id, evidenceType, isCurrent: true }, data: { isCurrent: false } });
       const created = await tx.paymentEvidence.create({ data: { paymentId: payment.id, fileUrl: path.basename(req.file.path), fileName: req.file.originalname, mimeType: req.file.mimetype, uploadedById: req.user.id, evidenceType, isCurrent: true } });
       const nextStatus = evidenceType === "EMPLOYER" ? PaymentStatus.EVIDENCE_SUBMITTED : payment.status;
-      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: evidenceType === "EMPLOYER" ? "EMPLOYER_EVIDENCE_UPLOADED" : evidenceType === "EMPLOYEE_RECEIPT" ? "EMPLOYEE_RECEIPT_EVIDENCE_UPLOADED" : "RECONCILIATION_EVIDENCE_UPLOADED", fromStatus: payment.status, toStatus: nextStatus, details: { evidenceId: created.id, evidenceType, fileName: created.fileName, version: payment.evidence.filter((e) => e.evidenceType === evidenceType).length + 1, previousVerificationInvalidated: evidenceType === "EMPLOYER" && payment.status === PaymentStatus.VERIFIED } } });
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: evidenceType === "EMPLOYER" ? "EMPLOYER_EVIDENCE_UPLOADED" : "EMPLOYEE_RECEIPT_EVIDENCE_UPLOADED", fromStatus: payment.status, toStatus: nextStatus, details: { evidenceId: created.id, evidenceType, fileName: created.fileName, version: payment.evidence.filter((e) => e.evidenceType === evidenceType).length + 1, previousVerificationInvalidated: evidenceType === "EMPLOYER" && payment.status === PaymentStatus.VERIFIED } } });
       return created;
     }, { isolationLevel: "Serializable" });
-    await audit(req, evidenceType === "EMPLOYER" ? "PAYMENT_EVIDENCE_UPLOADED" : evidenceType === "EMPLOYEE_RECEIPT" ? "PAYMENT_RECEIPT_EVIDENCE_UPLOADED" : "PAYMENT_RECONCILIATION_EVIDENCE_UPLOADED", "PAYMENT", payment.id, { evidenceId: evidence.id, evidenceType });
+    await audit(req, evidenceType === "EMPLOYER" ? "PAYMENT_EVIDENCE_UPLOADED" : "PAYMENT_RECEIPT_EVIDENCE_UPLOADED", "PAYMENT", payment.id, { evidenceId: evidence.id, evidenceType });
     res.status(201).json({ ...evidence, fileUrl: undefined });
   } catch (e) { console.error(e); if (req.file?.path) fs.unlink(req.file.path, () => {}); fail(res, 400, "Could not upload payment evidence"); }
 });
@@ -6991,26 +7040,19 @@ app.get("/api/payments/:id/evidence/:evidenceId/download", auth, async (req, res
 
 app.post("/api/payments/:id/verify", auth, allow(Role.ADMIN, Role.HR), async (req, res) => {
   try {
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true, evidence: true, batch: { include: { evidence: { where: { isCurrent: true } } } }, initiatedBy: { select: { id: true, role: true } } } });
+    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true, evidence: true, initiatedBy: { select: { id: true, role: true } } } });
     if (!payment) return fail(res, 404, "Payment not found");
     if (payment.initiatedById === req.user.id) return fail(res, 403, "The person who initiated a payment cannot verify it");
     if (!canVerifyPayment({ initiatedById: payment.initiatedById, initiatorRole: payment.initiatedBy?.role, verifierId: req.user.id, verifierRole: req.user.role })) return fail(res, 403, "The payment initiator cannot verify their own payment. An independent Admin or HR reviewer is required.");
     if (![Role.ADMIN, Role.HR].includes(req.user.role)) return fail(res, 403, "Only Admin or HR may verify employer payment evidence.");
     if (![PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED].includes(payment.status)) return fail(res, 409, "This payment cannot be verified in its current state");
-    const hasEmployerEvidence = payment.evidence.some((item) => item.evidenceType === "EMPLOYER" && item.isCurrent) || payment.batch?.evidence?.some((item) => item.isCurrent);
-    const hasStructuredCashRecord = payment.method === PaymentMethod.CASH && Boolean(payment.cashDisbursement);
-    if (!hasEmployerEvidence && !hasStructuredCashRecord) return fail(res, 400, "Upload individual/shared employer evidence or record the structured cash handover before independent verification.");
-    const verificationNote = String(req.body.note || "").trim();
-    const checklist = validatePaymentVerificationChecks(req.body.checks, verificationNote);
-    if (!checklist.ok) return fail(res, 400, checklist.message);
-    const checks = checklist.checks;
+    if (!payment.evidence.some((item) => item.evidenceType === "EMPLOYER" && item.isCurrent)) return fail(res, 400, "Upload employer payment evidence before independent verification.");
     const updated = await prisma.$transaction(async (tx) => {
       const currentEvidence = await tx.paymentEvidence.findFirst({ where: { paymentId: payment.id, evidenceType: "EMPLOYER", isCurrent: true }, select: { id: true } });
-      const currentBatchEvidence = payment.batchId ? await tx.paymentBatchEvidence.findFirst({ where: { batchId: payment.batchId, isCurrent: true }, select: { id: true } }) : null;
-      if (!currentEvidence && !currentBatchEvidence && !(payment.method === PaymentMethod.CASH && payment.cashDisbursement)) throw new Error("Current individual/shared employer evidence or structured cash handover is required before verification.");
-      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: payment.status, verifiedById: null }, data: { status: PaymentStatus.VERIFIED, verifiedById: req.user.id, verifiedAt: new Date(), verificationChecks: checks.length ? checks : undefined, verificationNote: verificationNote || null } });
+      if (!currentEvidence) throw new Error("Current employer payment evidence is required before verification.");
+      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: payment.status, verifiedById: null }, data: { status: PaymentStatus.VERIFIED, verifiedById: req.user.id, verifiedAt: new Date() } });
       if (changed.count !== 1) throw new Error("Another reviewer has already verified or changed this payment. Refresh the ledger.");
-      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "PAYMENT_VERIFIED", fromStatus: payment.status, toStatus: PaymentStatus.VERIFIED, details: { verificationNote: verificationNote || null, verificationChecks: checks, evidenceId: currentEvidence?.id || null, batchEvidenceId: currentBatchEvidence?.id || null } } });
+      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "PAYMENT_VERIFIED", fromStatus: payment.status, toStatus: PaymentStatus.VERIFIED, details: { verificationNote: String(req.body.note || "").trim() || null, evidenceId: currentEvidence.id } } });
       return tx.paymentRecord.findUnique({ where: { id: payment.id } });
     }, { isolationLevel: "Serializable" });
     await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
@@ -7063,9 +7105,8 @@ app.post("/api/payments/:id/dispute", auth, async (req, res) => {
   } catch { fail(res, 400, "Could not submit payment dispute"); }
 });
 
-app.post("/api/payments/:id/reverse", auth, async (req, res) => {
+app.post("/api/payments/:id/reverse", auth, permission("PAYMENT_VERIFY"), async (req, res) => {
   try {
-    if (!canAuthorizePaymentReversal(req.user.role)) return fail(res, 403, "Only Admin may authorize a payment reversal.");
     const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
     if (!payment) return fail(res, 404, "Payment not found");
     if (payment.initiatedById === req.user.id) return fail(res, 403, "The payment initiator cannot approve its reversal");
@@ -7090,70 +7131,6 @@ app.post("/api/payments/:id/reverse", auth, async (req, res) => {
   } catch (e) { console.error(e); fail(res, 409, e.message || "Could not reverse payment"); }
 });
 
-app.patch("/api/payments/:id/reference", auth, async (req, res) => {
-  try {
-    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only the payment initiator or Admin may update a transaction reference.");
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
-    if (!payment) return fail(res, 404, "Payment not found");
-    if (payment.initiatedById !== req.user.id && req.user.role !== Role.ADMIN) return fail(res, 403, "Only the original payment initiator or Admin may update this reference.");
-    if (!canEditPaymentReference(payment.status)) return fail(res, 409, "References are locked after employee confirmation, reconciliation, failure or reversal.");
-    const transactionRef = String(req.body.transactionRef || "").trim();
-    if (transactionRef.length > 120) return fail(res, 400, "Transaction reference must be 120 characters or fewer.");
-    const updated = await prisma.$transaction(async (tx) => {
-      const current = await tx.paymentRecord.findUnique({ where: { id: payment.id } });
-      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, transactionRef: current.transactionRef, status: payment.status }, data: { transactionRef: transactionRef || null } });
-      if (changed.count !== 1) throw new Error("Payment reference changed concurrently. Refresh and retry.");
-      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "PAYMENT_REFERENCE_UPDATED", details: { previousReference: current.transactionRef, newReference: transactionRef || null } } });
-      return tx.paymentRecord.findUnique({ where: { id: payment.id } });
-    });
-    await audit(req, "PAYMENT_REFERENCE_UPDATED", "PAYMENT", payment.id, { previousReference: payment.transactionRef, newReference: transactionRef || null });
-    res.json(updated);
-  } catch (e) { fail(res, 409, e.message || "Could not update payment reference"); }
-});
-
-app.post("/api/payments/:id/cash-disbursement", auth, async (req, res) => {
-  try {
-    if (![Role.PAYROLL_MANAGER, Role.ADMIN].includes(req.user.role)) return fail(res, 403, "Only the payment initiator or authorized Admin may record employer cash disbursement.");
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) } });
-    if (!payment || payment.method !== PaymentMethod.CASH) return fail(res, 404, "Cash payment not found");
-    if (payment.initiatedById !== req.user.id) return fail(res, 403, "Only the payment initiator may record cash disbursement.");
-    if (![PaymentStatus.PROCESSING, PaymentStatus.EVIDENCE_SUBMITTED].includes(payment.status)) return fail(res, 409, "Cash disbursement details can only be recorded before verification.");
-    const { date, recipient, handedOverBy, witness, voucherReference } = req.body || {};
-    const amount = Number(req.body.amount);
-    const dateCheck = date ? parseStrictDate(date, "Cash handover date") : { valid: false };
-    if (!dateCheck.valid || !recipient?.trim?.() || !handedOverBy?.trim?.() || !Number.isFinite(amount) || amount <= 0 || Math.abs(amount - Number(payment.amount)) > 0.009) return fail(res, 400, "Provide a valid date, exact payment amount, recipient and person handing over cash.");
-    const details = { date: String(date), amount, recipient: String(recipient).trim(), handedOverBy: String(handedOverBy).trim(), witness: String(witness || "").trim() || null, voucherReference: String(voucherReference || "").trim() || null, employerDeclaredHandedOver: true };
-    const updated = await prisma.$transaction(async (tx) => {
-      const row = await tx.paymentRecord.update({ where: { id: payment.id }, data: { cashDisbursement: details } });
-      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "CASH_DISBURSEMENT_RECORDED", details } });
-      return row;
-    });
-    await audit(req, "CASH_DISBURSEMENT_RECORDED", "PAYMENT", payment.id, details);
-    res.json(updated);
-  } catch (e) { fail(res, 400, e.message || "Could not record cash disbursement"); }
-});
-
-app.post("/api/payments/:id/cash-acknowledgment", auth, async (req, res) => {
-  try {
-    const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
-    if (!payment || payment.method !== PaymentMethod.CASH || req.user.role !== Role.EMPLOYEE || !req.user.employeeId || payment.payrollRecord.employeeId !== req.user.employeeId) return fail(res, 404, "Cash payment not found for your account");
-    if (payment.status !== PaymentStatus.VERIFIED) return fail(res, 409, "Employer evidence must be independently verified before employee acknowledgment.");
-    const { receivedAt, amount, acknowledgment } = req.body || {};
-    const receivedAmount = Number(amount);
-    if (!receivedAt || !Number.isFinite(receivedAmount) || Math.abs(receivedAmount - Number(payment.amount)) > 0.009 || acknowledgment !== true) return fail(res, 400, "Confirm the exact amount and acknowledge that cash was physically received.");
-    const details = { receivedAt: String(receivedAt), amount: receivedAmount, acknowledgedByEmployeeId: req.user.employeeId, acknowledgment: true, employeeDeclaration: true };
-    const updated = await prisma.$transaction(async (tx) => {
-      const changed = await tx.paymentRecord.updateMany({ where: { id: payment.id, status: PaymentStatus.VERIFIED, confirmedById: null }, data: { cashAcknowledgment: details, status: PaymentStatus.EMPLOYEE_CONFIRMED, confirmedById: req.user.id, employeeConfirmedAt: new Date() } });
-      if (changed.count !== 1) throw new Error("Payment was already acknowledged or changed.");
-      await tx.paymentEvent.create({ data: { paymentId: payment.id, actorId: req.user.id, action: "EMPLOYEE_CASH_ACKNOWLEDGED", fromStatus: PaymentStatus.VERIFIED, toStatus: PaymentStatus.EMPLOYEE_CONFIRMED, details } });
-      return tx.paymentRecord.findUnique({ where: { id: payment.id } });
-    }, { isolationLevel: "Serializable" });
-    await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
-    await audit(req, "EMPLOYEE_CASH_ACKNOWLEDGED", "PAYMENT", payment.id, details);
-    res.json(updated);
-  } catch (e) { fail(res, 400, e.message || "Could not acknowledge cash receipt"); }
-});
-
 app.post("/api/payments/:id/reconcile", auth, permission("PAYMENT_RECONCILE"), async (req, res) => {
   try {
     const payment = await prisma.paymentRecord.findUnique({ where: { id: num(req.params.id) }, include: { payrollRecord: true } });
@@ -7161,10 +7138,10 @@ app.post("/api/payments/:id/reconcile", auth, permission("PAYMENT_RECONCILE"), a
     if (!canReconcilePayment(payment.status)) return fail(res, 409, "Employee receipt confirmation is required before bank reconciliation");
     const bankReference = String(req.body.bankReference || "").trim();
     if (!bankReference) return fail(res, 400, "A bank statement reference is required for reconciliation");
-    const duplicateReference = await prisma.paymentRecord.findFirst({ where: { id: { not: payment.id }, OR: [{ transactionRef: bankReference }, { reconciliationReference: bankReference }], status: { in: [PaymentStatus.VERIFIED, PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED] } }, select: { id: true } });
+    const duplicateReference = await prisma.paymentRecord.findFirst({ where: { id: { not: payment.id }, transactionRef: bankReference, status: { in: [PaymentStatus.VERIFIED, PaymentStatus.EMPLOYEE_CONFIRMED, PaymentStatus.RECONCILED] } }, select: { id: true } });
     if (duplicateReference) return fail(res, 409, "This bank statement reference is already attached to another settled payment");
     if (Number(payment.amount) <= 0) return fail(res, 409, "A non-positive payment cannot be reconciled");
-    const updated = await prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: PaymentStatus.RECONCILED, reconciledAt: new Date(), reconciledById: req.user.id, reconciliationReference: bankReference, events: { create: { actorId: req.user.id, action: "PAYMENT_RECONCILED", fromStatus: payment.status, toStatus: PaymentStatus.RECONCILED, details: { reconciliationReference: bankReference } } } } });
+    const updated = await prisma.paymentRecord.update({ where: { id: payment.id }, data: { status: PaymentStatus.RECONCILED, reconciledAt: new Date(), events: { create: { actorId: req.user.id, action: "PAYMENT_RECONCILED", fromStatus: payment.status, toStatus: PaymentStatus.RECONCILED, details: { bankReference } } } } });
     await refreshPayrollPaymentStatus(payment.payrollRecord.periodId);
     await audit(req, "PAYMENT_RECONCILED", "PAYMENT", payment.id, { bankReference });
     res.json(updated);
@@ -8570,150 +8547,112 @@ app.get("/api/users", auth, allow(Role.ADMIN), async (_req, res) => {
   }
 });
 
-app.post("/api/users", auth, allow(Role.ADMIN), async (req, res) => {
+app.post("/api/users", auth, allow(Role.ADMIN), async (_req, res) => {
+  return fail(
+    res,
+    410,
+    "Creating Admin, HR, and Payroll Manager accounts from Administration is disabled. Create employee profiles from the Employees section; their employee codes and employee login accounts are generated there.",
+  );
+});
+
+// Promote an existing, verified employee-linked login without replacing its
+// Employee record, employee code, credentials, or individual permission overrides.
+app.patch("/api/users/:id/role", auth, allow(Role.ADMIN), async (req, res) => {
   try {
-    const email = String(req.body.email || "")
-      .trim()
-      .toLowerCase();
+    const id = num(req.params.id);
+    const nextRole = String(req.body.role || "").trim().toUpperCase();
+    const allowedRoles = new Set([Role.EMPLOYEE, Role.HR, Role.PAYROLL_MANAGER]);
+    if (!allowedRoles.has(nextRole)) return fail(res, 400, "Choose Employee, HR, or Payroll Manager.");
 
-    const role = String(req.body.role || "").trim();
-    const emailCheck = validateEmail(email);
-    if (!emailCheck.valid) return fail(res, 400, emailCheck.message);
+    const target = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, email: true, role: true, employeeId: true, isActive: true, activatedAt: true },
+    });
+    if (!target) return fail(res, 404, "User account not found.");
+    if (target.role === Role.ADMIN) return fail(res, 403, "The standalone Admin account cannot be changed here.");
+    if (!target.employeeId) return fail(res, 400, "Only an account linked to an Employee profile can be assigned an employee role.");
+    if (!target.isActive) return fail(res, 400, "Reactivate this account before changing its role.");
+    if (!target.activatedAt) return fail(res, 400, "The employee must verify their email before a privileged role can be assigned.");
+    const roleChanged = target.role !== nextRole;
 
-    const allowedRoles = [Role.ADMIN, Role.HR, Role.PAYROLL_MANAGER];
+    // Keep the database role defaults aligned when an account is assigned (or
+    // re-saved with) a privileged role. This is deliberately an additive upsert:
+    // explicit UserPermission grants/revocations are never changed.
+    const roleDefaultPermissionCodes = {
+      HR: [
+        "EMPLOYEE_VIEW", "EMPLOYEE_CREATE", "EMPLOYEE_EDIT", "SALARY_VIEW", "SALARY_EDIT",
+        "ATTENDANCE_VIEW", "ATTENDANCE_EDIT", "OVERTIME_VIEW", "OVERTIME_REQUEST", "OVERTIME_MANAGE",
+        "LEAVE_VIEW", "LEAVE_REQUEST", "LEAVE_MANAGE", "LEAVE_APPROVE", "PAYROLL_VIEW",
+        "PAYROLL_APPROVE", "PAYSLIP_VIEW", "PAYMENT_VERIFY", "REPORT_CREATE", "REPORT_VIEW_ASSIGNED",
+        "REPORT_VIEW_ALL", "REPORT_ASSIGN", "REPORT_UPDATE", "REPORT_COMMENT", "REPORT_RESOLVE",
+        "REPORT_CLOSE", "REPORT_EXPORT", "USER_VIEW", "USER_CREATE", "USER_DEACTIVATE", "AUDIT_VIEW",
+        "HOLIDAY_VIEW", "HOLIDAY_MANAGE", "ANALYTICS_VIEW",
+      ],
+      PAYROLL_MANAGER: [
+        "EMPLOYEE_VIEW", "SALARY_VIEW", "SALARY_EDIT", "PAYROLL_CONFIG_VIEW", "PAYROLL_CONFIG_MANAGE",
+        "TAX_RULES_MANAGE", "TAX_RULES_REVIEW", "STATUTORY_RULES_MANAGE", "STATUTORY_RULES_REVIEW",
+        "SCHEME_ASSIGNMENTS_MANAGE", "SCHEME_ASSIGNMENTS_REVIEW", "EMPLOYER_CONTRIBUTIONS_MANAGE",
+        "EMPLOYER_CONTRIBUTIONS_REVIEW", "TAX_DECLARATIONS_REVIEW", "CONTRIBUTION_DEPOSITS_MANAGE",
+        "ATTENDANCE_VIEW", "OVERTIME_VIEW", "OVERTIME_REQUEST", "OVERTIME_MANAGE", "LEAVE_VIEW",
+        "PAYROLL_VIEW", "PAYROLL_PROCESS", "PAYROLL_PAY", "PAYROLL_LOCK", "PAYSLIP_VIEW", "PAYMENT_VIEW",
+        "PAYMENT_INITIATE", "PAYMENT_RECONCILE", "REPORT_CREATE", "REPORT_VIEW_ASSIGNED", "REPORT_VIEW_ALL",
+        "REPORT_COMMENT", "REPORT_UPDATE", "REPORT_EXPORT", "HOLIDAY_VIEW", "AUDIT_VIEW", "ANALYTICS_VIEW",
+      ],
+    };
 
-    if (!email || !role) {
-      return fail(res, 400, "Email and role are required");
+    if (roleChanged && (nextRole === Role.HR || nextRole === Role.PAYROLL_MANAGER)) {
+      const limits = await prisma.accountLimit.upsert({
+        where: { id: 1 }, update: {},
+        create: { id: 1, maxAdmins: 3, maxHr: 10, maxPayrollManagers: 5 },
+      });
+      const [hrCount, payrollCount] = await Promise.all([
+        prisma.user.count({ where: { role: Role.HR, isActive: true, id: { not: id } } }),
+        prisma.user.count({ where: { role: Role.PAYROLL_MANAGER, isActive: true, id: { not: id } } }),
+      ]);
+      if (nextRole === Role.HR && hrCount >= limits.maxHr) return fail(res, 409, `The HR account limit (${limits.maxHr}) has been reached.`);
+      if (nextRole === Role.PAYROLL_MANAGER && payrollCount >= limits.maxPayrollManagers) return fail(res, 409, `The Payroll Manager account limit (${limits.maxPayrollManagers}) has been reached.`);
     }
 
-    if (!allowedRoles.includes(role)) {
-      return fail(
-        res,
-        400,
-        "Only Admin, HR, and Payroll Manager accounts can be created here",
-      );
+    await prisma.$transaction(async (tx) => {
+      if (roleChanged) await tx.user.update({ where: { id }, data: { role: nextRole } });
+
+      for (const code of roleDefaultPermissionCodes[nextRole] || []) {
+        const permission = await tx.permission.upsert({
+          where: { code },
+          update: {},
+          create: { code, name: code.replaceAll("_", " ").toLowerCase() },
+        });
+        await tx.rolePermission.upsert({
+          where: { role_permissionId: { role: nextRole, permissionId: permission.id } },
+          update: {},
+          create: { role: nextRole, permissionId: permission.id },
+        });
+      }
+
+      // Force a fresh sign-in after a role change or a default-permission refresh.
+      await tx.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
+    });
+
+    if (roleChanged) {
+      await audit(req, "USER_ROLE_CHANGED", "USER", id, {
+        employeeId: target.employeeId, fromRole: target.role, toRole: nextRole,
+      });
+      await security(req, id, "USER_ROLE_CHANGED", { fromRole: target.role, toRole: nextRole, employeeId: target.employeeId });
+      await notify(id, "Your PayrollPro role was updated", `Your account role changed from ${target.role.replaceAll("_", " ")} to ${nextRole.replaceAll("_", " ")}. Sign in again to load your updated workspace.`, "SECURITY");
+    } else {
+      await audit(req, "ROLE_DEFAULT_PERMISSIONS_REFRESHED", "USER", id, {
+        employeeId: target.employeeId, role: nextRole,
+      });
     }
 
-    const limits = await prisma.accountLimit.upsert({
-      where: {
-        id: 1,
-      },
-      update: {},
-      create: {
-        id: 1,
-        maxAdmins: 3,
-        maxHr: 10,
-        maxPayrollManagers: 5,
-      },
+    const user = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, email: true, role: true, isActive: true, activatedAt: true, employee: { select: { id: true, employeeCode: true, firstName: true, lastName: true } } },
     });
-
-    const roleLimit = {
-      [Role.ADMIN]: limits.maxAdmins,
-      [Role.HR]: limits.maxHr,
-      [Role.PAYROLL_MANAGER]: limits.maxPayrollManagers,
-    }[role];
-
-    const activeCount = await prisma.user.count({
-      where: {
-        role,
-        isActive: true,
-      },
-    });
-
-    if (activeCount >= roleLimit) {
-      return fail(
-        res,
-        409,
-        `${role.replace(
-          "_",
-          " ",
-        )} account limit reached (${activeCount}/${roleLimit})`,
-      );
-    }
-
-    const existingUser = await prisma.user.findFirst({
-      where: { email: { equals: email, mode: "insensitive" } },
-      select: { id: true, isActive: true, role: true },
-    });
-
-    if (existingUser) {
-      return fail(
-        res,
-        409,
-        existingUser.isActive
-          ? "An account with this email already exists"
-          : "An account with this email already exists but is inactive",
-      );
-    }
-
-    const raw = randomToken();
-
-    const hash = await passwordHash(crypto.randomBytes(24).toString("hex"));
-
-    const user = await prisma.user.create({
-      data: {
-        employeeId: null,
-        email,
-        passwordHash: hash,
-        role,
-        mustChangePassword: true,
-      },
-    });
-
-    const tokenHash = hashToken(raw);
-
-    await prisma.passwordResetToken.create({
-      data: {
-        userId: user.id,
-        tokenHash,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        type: PasswordTokenType.ACTIVATION,
-      },
-    });
-
-    await audit(req, "ACCOUNT_CREATED", "USER", user.id, {
-      role,
-      accountType: "SYSTEM_ACCOUNT",
-    });
-
-    await notify(
-      user.id,
-      "Account created",
-      "Your PayrollPro account was created. Use the secure activation link to set your password.",
-      "SECURITY",
-    );
-
-    const activationUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}/reset-password?token=${raw}`;
-
-    await sendSecurityEmail({
-      to: user.email,
-      subject: "Your PayrollPro account",
-      html: `
-          <p>Your PayrollPro account has been created.</p>
-          <p><strong>Role:</strong> ${role.replace("_", " ")}</p>
-          <p><a href="${activationUrl}">Activate your account and set your password</a></p>
-          <p>This link expires in 24 hours.</p>
-        `,
-    }).catch(() => {});
-
-    res.status(201).json({
-      id: user.id,
-      email: user.email,
-      role: user.role,
-      isActive: user.isActive,
-      employee: null,
-      activationToken: process.env.NODE_ENV === "production" ? undefined : raw,
-    });
-  } catch (e) {
-    console.error(e);
-
-    fail(
-      res,
-      400,
-      e.code === "P2002"
-        ? "An account with this email already exists"
-        : "Could not create account",
-    );
+    return res.json({ message: roleChanged ? "Account role updated and role defaults synchronized. The employee link and employee code were preserved; the user must sign in again." : "Role defaults synchronized. The employee link, employee code, and individual permission overrides were preserved; the user must sign in again.", user });
+  } catch (error) {
+    console.error("Employee account role update failed:", error);
+    return fail(res, 400, "Could not update the employee account role.");
   }
 });
 
@@ -8813,8 +8752,10 @@ app.patch("/api/users/:id/email", auth, allow(Role.ADMIN), async (req, res) => {
       await tx.passwordResetToken.updateMany({ where: { userId: id, type: PasswordTokenType.ACTIVATION, usedAt: null }, data: { usedAt: new Date() } });
       await tx.passwordResetToken.create({ data: { userId: id, tokenHash: hashToken(raw), expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), type: PasswordTokenType.ACTIVATION } });
     });
-    const activationUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}/reset-password?token=${raw}`;
-    await sendSecurityEmail({ to: check.value, subject: "Verify your updated PayrollPro email", html: `<p>Your PayrollPro account email was changed by an administrator.</p><p><a href="${activationUrl}">Verify this email and reactivate your account</a></p><p>This link expires in 24 hours.</p>` });
+    const activationPath = target.employeeId ? "/reset-password" : "/verify-email";
+    const activationUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}${activationPath}?token=${raw}`;
+    const emailSent = await sendSecurityEmail({ to: check.value, subject: "Verify your updated PayrollPro email", html: `<p>Your PayrollPro account email was changed by an administrator.</p><p><a href="${activationUrl}">Verify this email and reactivate your account</a></p><p>This link expires in 24 hours.</p>` });
+    if (!emailSent) return fail(res, 503, "The email address was updated, but the verification email could not be sent. Use Resend verification after checking SMTP settings.");
     await audit(req, "USER_EMAIL_CHANGED", "USER", id, { oldEmail: target.email, newEmail: check.value });
     res.json({ message: "Email updated. The account is inactive until the new email address is verified.", email: check.value, isActive: false, emailVerified: false });
   } catch (e) { console.error(e); fail(res, 400, "Could not update account email. Check email delivery settings and try again."); }
@@ -8827,12 +8768,18 @@ app.post("/api/users/:id/resend-activation", auth, allow(Role.ADMIN), async (req
     if (!target) return fail(res, 404, "User not found");
     if (target.activatedAt) return fail(res, 409, "This email has already been verified.");
     const raw = randomToken();
-    await prisma.$transaction(async (tx) => {
-      await tx.passwordResetToken.updateMany({ where: { userId: id, type: PasswordTokenType.ACTIVATION, usedAt: null }, data: { usedAt: new Date() } });
-      await tx.passwordResetToken.create({ data: { userId: id, tokenHash: hashToken(raw), expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), type: PasswordTokenType.ACTIVATION } });
+    const created = await prisma.passwordResetToken.create({
+      data: { userId: id, tokenHash: hashToken(raw), expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), type: PasswordTokenType.ACTIVATION },
+      select: { id: true },
     });
-    const activationUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}/reset-password?token=${raw}`;
-    await sendSecurityEmail({ to: target.email, subject: "Verify your PayrollPro email", html: `<p>Please verify your email address and activate your PayrollPro account.</p><p><a href="${activationUrl}">Verify email and activate account</a></p><p>This link expires in 24 hours. If you did not expect this email, contact your administrator.</p>` });
+    const activationPath = target.employeeId ? "/reset-password" : "/verify-email";
+    const activationUrl = `${(process.env.CLIENT_URL || "http://localhost:5173").replace(/\/$/, "")}${activationPath}?token=${raw}`;
+    const emailSent = await sendSecurityEmail({ to: target.email, subject: "Verify your PayrollPro email", html: `<p>Please verify your email address and activate your PayrollPro account.</p><p><a href="${activationUrl}">Verify email and activate account</a></p><p>This link expires in 24 hours. If you did not expect this email, contact your administrator.</p>` });
+    if (!emailSent) {
+      await prisma.passwordResetToken.deleteMany({ where: { id: created.id } });
+      return fail(res, 503, "Could not send activation email. Check SMTP settings and try again.");
+    }
+    await prisma.passwordResetToken.updateMany({ where: { userId: id, type: PasswordTokenType.ACTIVATION, usedAt: null, id: { not: created.id } }, data: { usedAt: new Date() } });
     await audit(req, "EMAIL_ACTIVATION_RESENT", "USER", id, {});
     res.json({ message: "A new email verification and activation link has been sent." });
   } catch (e) { console.error(e); fail(res, 400, "Could not resend activation email. Check email delivery settings."); }

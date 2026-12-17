@@ -28,7 +28,7 @@ export default function SalaryPage() {
   const isHr = hasRole('HR');
   const isPayrollManager = hasRole('PAYROLL_MANAGER');
   const isAdmin = hasRole('ADMIN');
-  const canEdit = hasPermission('SALARY_EDIT') && (isHr || isPayrollManager);
+  const canEdit = hasPermission('SALARY_EDIT');
   const canReview = isHr || isPayrollManager || isAdmin;
   const [rows, setRows] = useState([]);
   const [approvals, setApprovals] = useState([]);

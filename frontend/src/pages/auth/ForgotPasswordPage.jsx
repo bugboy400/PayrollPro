@@ -14,11 +14,11 @@ export default function ForgotPasswordPage() {
     try {
       await api.post('/auth/forgot-password', { email: email.trim().toLowerCase() });
       setSent(true);
-      toast.success('If an account exists, a reset link has been sent.');
+      toast.success('If an account exists and its email is verified, a reset link has been sent.');
     } catch (err) {
       // Backend should not reveal existence; still show generic success
       setSent(true);
-      toast.success('If an account exists, a reset link has been sent.');
+      toast.success('If an account exists and its email is verified, a reset link has been sent.');
     } finally {
       setLoading(false);
     }
@@ -29,12 +29,12 @@ export default function ForgotPasswordPage() {
       <div className="w-full max-w-md card">
         <h1 className="text-xl font-bold">Forgot password</h1>
         <p className="mt-1 text-sm text-slate-500">
-          Enter your email and we will send a secure reset link if an account exists.
+          Enter your email and we will send a secure reset link if an account exists and its email address has been verified.
         </p>
 
         {sent ? (
           <div className="mt-6 rounded-lg bg-green-50 p-4 text-sm text-green-800 dark:bg-green-950/40 dark:text-green-200">
-            Check your email for the password reset link. It expires shortly.
+            If your account exists and its email is verified, check your inbox for a password reset link. Unverified accounts must verify their email before password recovery is available.
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">

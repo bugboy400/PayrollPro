@@ -50,7 +50,7 @@ export default function SetupPage() {
     if (form.password.length < 12) { toast.error('Password must be at least 12 characters'); return; }
     setLoading(true);
     try {
-      await api.post('/setup', {
+      const { data } = await api.post('/setup', {
         companyName: form.companyName,
         legalName: form.legalName || form.companyName,
         email: form.email.trim().toLowerCase(),
@@ -62,7 +62,7 @@ export default function SetupPage() {
         vat: form.vat || undefined,
         registrationNumber: form.registrationNumber || undefined,
       });
-      toast.success('PayrollPro initialized successfully. Please sign in.');
+      toast.success(data.message || 'PayrollPro initialized. Check your email to verify the administrator account.');
       navigate('/login');
     } catch (err) {
       toast.error(getError(err));
@@ -88,7 +88,7 @@ export default function SetupPage() {
           </div>
           <h1 className="text-3xl font-bold text-slate-900 dark:text-white">Initialize PayrollPro</h1>
           <p className="mt-2 text-slate-500">
-            Create the first administrator and company profile. This can only be done once.
+            Create the company profile and first administrator. The administrator must verify the email address before signing in.
           </p>
         </div>
 

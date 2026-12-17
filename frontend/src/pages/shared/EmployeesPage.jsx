@@ -102,7 +102,7 @@ export default function EmployeesPage() {
         otherAllowance: Number(form.otherAllowance),
         overtimeRate: Number(form.overtimeRate),
       });
-      toast.success('Employee and linked login account created');
+      toast.success(`Employee ${createdEmployee.employeeCode || ''} and linked login account created`.trim());
       if (createdEmployee?.account?.activationToken) {
         const activationUrl = `${window.location.origin}/reset-password?token=${createdEmployee.account.activationToken}`;
         window.alert(`Employee ID: ${createdEmployee.employeeCode}\n\nDevelopment activation link (email may also be sent):\n${activationUrl}`);
